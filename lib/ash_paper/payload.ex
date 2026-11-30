@@ -5,6 +5,12 @@ defmodule AshPaper.Payload do
   `%{"text" => text, "strong" => boolean}`, from a source list of strings (plain) and
   `{:strong, string}`. `facts` are the same values typed, which let a later requirement be replayed.
   A required value that is absent is an error naming it, so a caller can ask for it.
+
+  `sections` is nil unless the schema declares a `section`. Then it lists every row of every
+  section in declaration order, each a map with string keys: its `"key"` (`"<section>/<index>"`,
+  which names its blocks in read-back), its `"heading"`, and its `"fields"`, `"field_order"`,
+  `"labels"`, `"tables"`, `"table_order"` and `"columns"`, shaped as the payload's own. Its facts
+  are under `facts["sections"]`, each `%{"heading" => ..., "fields" => ..., "tables" => ...}`.
   """
 
   alias AshPaper.{Format, Schema}
@@ -23,7 +29,7 @@ defmodule AshPaper.Payload do
     :columns,
     :facts
   ]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [sections: nil]
 
   @type t :: %__MODULE__{}
   @type problem :: {:missing | :not_loaded | :no_currency | :wrong_type, String.t()}
@@ -32,44 +38,72 @@ defmodule AshPaper.Payload do
   def build(schema, source, opts) do
     locale = Keyword.fetch!(opts, :locale)
     {fields, field_problems} = read_fields(Schema.fields(schema), source, locale, "")
-    tables = Enum.map(Schema.tables(schema), &read_table(&1, source, locale))
+    tables = Enum.map(Schema.tables(schema), &read_table(&1, source, locale, ""))
+    sections = Enum.map(Schema.sections(schema), &read_section(&1, source, locale))
 
-    case field_problems ++ Enum.flat_map(tables, &elem(&1, 2)) do
-      [] -> {:ok, assemble(schema, Keyword.fetch!(opts, :title), locale, fields, tables)}
-      problems -> {:error, problems}
+    case field_problems ++
+           Enum.flat_map(tables, &elem(&1, 2)) ++ Enum.flat_map(sections, &elem(&1, 1)) do
+      [] ->
+        payload = assemble(schema, Keyword.fetch!(opts, :title), locale, fields, tables)
+        {:ok, with_sections(payload, Enum.flat_map(sections, &elem(&1, 0)), schema)}
+
+      problems ->
+        {:error, problems}
     end
   end
 
   defp assemble(schema, title, locale, fields, tables) do
-    field_labels =
-      for f <- Schema.fields(schema), into: %{}, do: {name(f), label(f.label, locale)}
-
-    column_labels =
-      for t <- Schema.tables(schema),
-          c <- t.columns,
-          into: %{},
-          do: {"#{t.name}.#{c.name}", label(c.label, locale)}
-
     %__MODULE__{
       title: title,
       locale: locale,
       schema_key: Schema.key(schema),
       schema_version: Schema.version(schema),
-      fields: for({key, display, _fact} <- fields, into: %{}, do: {key, display}),
+      fields: displays(fields),
       field_order: Enum.map(fields, &elem(&1, 0)),
-      labels: Map.merge(field_labels, column_labels),
-      tables:
-        for({key, rows, _} <- tables, into: %{}, do: {key, Enum.map(rows, &rows_display/1)}),
+      labels: labels(Schema.fields(schema), Schema.tables(schema), locale),
+      tables: tables_display(tables),
       table_order: Enum.map(tables, &elem(&1, 0)),
-      columns:
-        for(t <- Schema.tables(schema), into: %{}, do: {name(t), Enum.map(t.columns, &name/1)}),
-      facts: %{
-        "fields" => for({key, _display, fact} <- fields, into: %{}, do: {key, fact}),
-        "tables" =>
-          for({key, rows, _} <- tables, into: %{}, do: {key, Enum.map(rows, &rows_facts/1)})
-      }
+      columns: columns(Schema.tables(schema)),
+      facts: %{"fields" => facts(fields), "tables" => tables_facts(tables)}
     }
   end
+
+  # A schema without a section leaves the payload exactly as it was before sections existed.
+  defp with_sections(payload, rows, schema) do
+    if Schema.sections(schema) == [] do
+      payload
+    else
+      %{
+        payload
+        | sections: Enum.map(rows, &elem(&1, 0)),
+          facts: Map.put(payload.facts, "sections", Enum.map(rows, &elem(&1, 1)))
+      }
+    end
+  end
+
+  defp labels(fields, tables, locale) do
+    field_labels = for f <- fields, into: %{}, do: {name(f), label(f.label, locale)}
+
+    column_labels =
+      for t <- tables,
+          c <- t.columns,
+          into: %{},
+          do: {"#{t.name}.#{c.name}", label(c.label, locale)}
+
+    Map.merge(field_labels, column_labels)
+  end
+
+  defp columns(tables),
+    do: for(t <- tables, into: %{}, do: {name(t), Enum.map(t.columns, &name/1)})
+
+  defp displays(read), do: for({key, display, _fact} <- read, into: %{}, do: {key, display})
+  defp facts(read), do: for({key, _display, fact} <- read, into: %{}, do: {key, fact})
+
+  defp tables_display(tables),
+    do: for({key, rows, _} <- tables, into: %{}, do: {key, Enum.map(rows, &rows_display/1)})
+
+  defp tables_facts(tables),
+    do: for({key, rows, _} <- tables, into: %{}, do: {key, Enum.map(rows, &rows_facts/1)})
 
   defp rows_display(row), do: for({key, display, _fact} <- row, into: %{}, do: {key, display})
   defp rows_facts(row), do: for({key, _display, fact} <- row, into: %{}, do: {key, fact})
@@ -97,26 +131,84 @@ defmodule AshPaper.Payload do
     end
   end
 
-  defp read_table(table, source, locale) do
+  defp read_table(table, source, locale, prefix) do
     key = name(table)
 
-    case fetch(source, table.path || [table.name]) do
-      {:ok, rows} when is_list(rows) ->
+    case read_list(source, table.path || [table.name], prefix <> key) do
+      {:ok, rows} ->
         results =
           rows
           |> Enum.with_index()
-          |> Enum.map(fn {row, i} -> read_fields(table.columns, row, locale, "#{key}[#{i}].") end)
+          |> Enum.map(fn {row, i} ->
+            read_fields(table.columns, row, locale, "#{prefix}#{key}[#{i}].")
+          end)
 
         {key, Enum.map(results, &elem(&1, 0)), Enum.flat_map(results, &elem(&1, 1))}
 
-      {:ok, nil} ->
-        {key, [], [{:missing, key}]}
+      {:error, problem} ->
+        {key, [], [problem]}
+    end
+  end
 
-      {:ok, _other} ->
-        {key, [], [{:wrong_type, key}]}
+  # Every row of a section, as `{payload section, its facts}`, with the problems of all of them.
+  defp read_section(section, source, locale) do
+    key = name(section)
 
-      :not_loaded ->
-        {key, [], [{:not_loaded, key}]}
+    case read_list(source, section.path || [section.name], key) do
+      {:ok, rows} ->
+        results =
+          rows |> Enum.with_index() |> Enum.map(&read_section_row(section, &1, locale))
+
+        {Enum.map(results, &elem(&1, 0)), Enum.flat_map(results, &elem(&1, 1))}
+
+      {:error, problem} ->
+        {[], [problem]}
+    end
+  end
+
+  defp read_section_row(section, {row, i}, locale) do
+    prefix = "#{name(section)}[#{i}]."
+    heading = read_heading(fetch(row, section.heading), prefix <> "heading")
+    {fields, field_problems} = read_fields(section.fields, row, locale, prefix)
+    tables = Enum.map(section.tables, &read_table(&1, row, locale, prefix))
+
+    problems =
+      List.wrap(elem(heading, 1)) ++ field_problems ++ Enum.flat_map(tables, &elem(&1, 2))
+
+    shown = %{
+      "key" => "#{name(section)}/#{i}",
+      "heading" => elem(heading, 0),
+      "fields" => displays(fields),
+      "field_order" => Enum.map(fields, &elem(&1, 0)),
+      "labels" => labels(section.fields, section.tables, locale),
+      "tables" => tables_display(tables),
+      "table_order" => Enum.map(tables, &elem(&1, 0)),
+      "columns" => columns(section.tables)
+    }
+
+    facts = %{
+      "heading" => elem(heading, 0),
+      "fields" => facts(fields),
+      "tables" => tables_facts(tables)
+    }
+
+    {{shown, facts}, problems}
+  end
+
+  defp read_heading({:ok, text}, reported) when is_binary(text) do
+    if String.trim(text) == "", do: {nil, {:wrong_type, reported}}, else: {text, nil}
+  end
+
+  defp read_heading({:ok, nil}, reported), do: {nil, {:missing, reported}}
+  defp read_heading({:ok, _other}, reported), do: {nil, {:wrong_type, reported}}
+  defp read_heading(:not_loaded, reported), do: {nil, {:not_loaded, reported}}
+
+  defp read_list(source, path, reported) do
+    case fetch(source, path) do
+      {:ok, rows} when is_list(rows) -> {:ok, rows}
+      {:ok, nil} -> {:error, {:missing, reported}}
+      {:ok, _other} -> {:error, {:wrong_type, reported}}
+      :not_loaded -> {:error, {:not_loaded, reported}}
     end
   end
 
@@ -196,10 +288,10 @@ defmodule AshPaper.Payload do
 
   defp last(reported), do: reported |> String.split(".") |> List.last()
 
-  @doc "What Typst reads."
+  @doc "What Typst reads. It carries `sections` only when the payload has them."
   @spec document(t(), [map()]) :: map()
   def document(%__MODULE__{} = payload, clauses) do
-    %{
+    document = %{
       title: payload.title,
       locale: payload.locale,
       fields: payload.fields,
@@ -210,6 +302,8 @@ defmodule AshPaper.Payload do
       columns: payload.columns,
       clauses: clauses
     }
+
+    if payload.sections, do: Map.put(document, :sections, payload.sections), else: document
   end
 
   @document_parts [
@@ -229,7 +323,7 @@ defmodule AshPaper.Payload do
   strings, so a document stored as JSON reads back as well as one held in memory; a string
   locale must name an existing atom. `schema` supplies what the document does not carry (its
   key and version). The document's clauses are not part of the payload: read them with
-  `document_clauses/1`.
+  `document_clauses/1`. A document that carries no `sections` gives a payload without them.
 
   `{:error, {:incomplete, parts}}` names every part the document lacks.
   """
@@ -243,6 +337,12 @@ defmodule AshPaper.Payload do
         with {:ok, locale} <- stored_locale(elem(parts.locale, 1)) do
           values = for {part, {:ok, value}} <- parts, into: %{}, do: {part, value}
 
+          sections =
+            case document_part(document, :sections) do
+              {:ok, sections} -> sections
+              :error -> nil
+            end
+
           {:ok,
            struct!(
              __MODULE__,
@@ -250,7 +350,8 @@ defmodule AshPaper.Payload do
                locale: locale,
                schema_key: Schema.key(schema),
                schema_version: Schema.version(schema),
-               facts: facts
+               facts: facts,
+               sections: sections
              })
            )}
         end

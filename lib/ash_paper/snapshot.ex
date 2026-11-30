@@ -50,11 +50,17 @@ defmodule AshPaper.Snapshot do
 
   @doc """
   The keyed hash of `payload` that `build/1` records as the snapshot's `payload_hash`. `key` is
-  the secret `build/1` was given as `hash_key` (at least 16 bytes).
+  the secret `build/1` was given as `hash_key` (at least 16 bytes). A payload without sections
+  hashes as it did before sections existed.
   """
   @spec payload_hash(binary(), Payload.t()) :: String.t()
   def payload_hash(key, %Payload{} = payload),
-    do: Canonical.keyed_hash(key, Map.from_struct(payload))
+    do: Canonical.keyed_hash(key, hashed(payload))
+
+  defp hashed(%Payload{sections: nil} = payload),
+    do: payload |> Map.from_struct() |> Map.delete(:sections)
+
+  defp hashed(%Payload{} = payload), do: Map.from_struct(payload)
 
   @doc """
   The snapshot as a host stores it: `%{"digest" => digest, "snapshot" => map}`, where the map is

@@ -8,8 +8,8 @@ defmodule AshPaper.Layout do
 
   The lint runs at compile time. It is a backstop for code review, not a sandbox: the compile
   also runs with no filesystem beyond the kernel's own library and no system fonts. A layout may
-  import the kernel's `paper.typ` and its opt-in `paper-exact.typ` (exact tables, see
-  `AshPaper.Verify`), and nothing else.
+  import the kernel's `paper.typ` and its opt-in files, `paper-exact.typ` (exact tables) and
+  `paper-sections.typ` (sections, headings and contents; see `AshPaper.Verify`), and nothing else.
   """
 
   @enforce_keys [:key, :version, :source, :hash]
@@ -28,7 +28,7 @@ defmodule AshPaper.Layout do
   ]
 
   # The kernel's own Typst library: `paper.typ`, and the opt-in files beside it.
-  @library ["paper.typ", "paper-exact.typ"]
+  @library ["paper.typ", "paper-exact.typ", "paper-sections.typ"]
 
   defmacro __using__(opts) do
     quote bind_quoted: [opts: opts] do
@@ -74,17 +74,22 @@ defmodule AshPaper.Layout do
     forbidden ++ bad_imports ++ finish
   end
 
-  # The opt-in library files a layout imports. A render pins each, so a layout that imports none
-  # renders under exactly the pins it always had.
+  # The opt-in library files a layout imports, and those they import in turn. A render pins each,
+  # so a layout that imports none renders under exactly the pins it always had.
   @doc false
   @spec opt_in_files(t()) :: [String.t()]
-  def opt_in_files(%__MODULE__{source: source}) do
-    source
-    |> imports()
-    |> Enum.filter(&(&1 in @library and &1 != "paper.typ"))
-    |> Enum.uniq()
-    |> Enum.sort()
+  def opt_in_files(%__MODULE__{source: source}), do: source |> opt_ins([]) |> Enum.sort()
+
+  defp opt_ins(source, seen) do
+    Enum.reduce(imports(source), seen, fn file, seen ->
+      if file in @library and file != "paper.typ" and file not in seen,
+        do: opt_ins(library_source(file), [file | seen]),
+        else: seen
+    end)
   end
+
+  defp library_source(file),
+    do: File.read!(Application.app_dir(:ash_paper, Path.join("priv/typst", file)))
 
   defp imports(source),
     do: Regex.scan(~r/#?\bimport\s+"([^"]+)"/, source, capture: :all_but_first) |> List.flatten()

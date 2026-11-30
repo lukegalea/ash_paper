@@ -20,6 +20,24 @@ defmodule AshPaper.Verify do
     than a page overflows it) or whose marks are on different pages is `:unmeasured`, as is a
     value of runs in a table read by the row rule (only `paper-exact-table` renders runs).
 
+  A payload with sections (`paper-sections.typ`) is also read section by section, each
+  section's blocks keyed under its own key (`"field:chapters/0/summary"`,
+  `"cell:chapters/0/steps/1/action"`):
+
+  - a section whose **heading** the document does not print fails (`{:mismatch, :section, key}`),
+    and its blocks are not read;
+  - a **heading** block's text equals the section's heading; a heading whose marks are on two
+    pages is `:unmeasured`, since the page it is on is then not known;
+  - the section's **fields** and **tables** are read by the rules above;
+  - when the document prints a contents list (`paper-outline()`), each printed section's
+    **contents** entry reads exactly its heading, then the number of the page its heading's
+    mark is on. The entry's text is what lies left of its `"page"` mark, and the number what
+    lies from it on, so the two cannot run together. A printed section without an entry fails;
+    an entry without a `"page"` mark, or whose marks are on two pages, is `:unmeasured`;
+  - the PDF's **bookmarks**, depth first, equal the sections' headings in payload order, one for
+    one (`{:mismatch, :bookmark, key}`, or `"outline/<n>"` for a bookmark past the last
+    section). An outline the reader cannot decode is `:unmeasured`.
+
   Every comparison is on squashed text (`squash/1`): spacing is not compared, words and their
   order are.
   """
@@ -37,7 +55,8 @@ defmodule AshPaper.Verify do
   One document's labelled blocks, as read back from its bytes.
 
   Each block is under the id `"<kind>:<key>"` (`"field:vendor"`, `"clause:intro"`,
-  `"row:lines/0"`, and for a `paper-exact-table`, `"cell:steps/0/action"`) and holds the page
+  `"row:lines/0"`, for a `paper-exact-table`, `"cell:steps/0/action"`, and for sections,
+  `"heading:chapters/0"` and `"contents:chapters/0"`) and holds the page
   its start mark is on and its text: the runs inside the body region from its start mark to its
   end mark (a table row: to the next row or the table's end; a cell: within the cell's
   horizontal extent, as `read_back/5` reads it), a line at a time, lines joined by one space.
@@ -61,7 +80,7 @@ defmodule AshPaper.Verify do
           furniture: String.t()
         }
 
-  @kinds ["field", "clause", "row", "cell"]
+  @kinds ["field", "clause", "row", "cell", "heading", "contents"]
 
   @spec read_back(binary(), [map()], Payload.t(), [map()], Theme.t()) :: outcome()
   def read_back(bytes, marks, %Payload{} = payload, clauses, %Theme{} = theme) do
@@ -69,7 +88,7 @@ defmodule AshPaper.Verify do
       {:ok, runs, heights} ->
         {body, _furniture} = split_body(runs, heights, theme)
         texts = for b <- located(body, marks), into: %{}, do: {{b.kind, b.key}, b.text}
-        compare(texts, marks, payload, clauses)
+        compare(texts, marks, payload, clauses, bytes)
 
       {:error, reason} ->
         %{status: :unmeasured, problems: [{:unreadable, reason}], checked: 0}
@@ -155,6 +174,40 @@ defmodule AshPaper.Verify do
     end
   end
 
+  defp block_text(
+         {%{"value" => %{"kind" => "heading", "key" => key}}, _index} = start,
+         body,
+         indexed
+       ) do
+    case find(indexed, "heading", key, "end") do
+      {_mark, _i} = stop ->
+        if page(start) == page(stop), do: collect(body, position(start), position(stop), 0.5)
+
+      nil ->
+        nil
+    end
+  end
+
+  # A contents entry: its text, then its page number, told apart by the "page" mark's x.
+  defp block_text(
+         {%{"value" => %{"kind" => "contents", "key" => key}}, _index} = start,
+         body,
+         indexed
+       ) do
+    with {_mark, _i} = stop <- find(indexed, "contents", key, "end"),
+         {number, _j} <- find(indexed, "contents", key, "page"),
+         true <- page(start) == page(stop) do
+      {text, page} =
+        body
+        |> between(position(start), position(stop), 0.5)
+        |> Enum.split_with(&(&1.x < number["x"] - 1))
+
+      String.trim(lines(text) <> " " <> lines(page))
+    else
+      _no_end_or_page -> nil
+    end
+  end
+
   defp block_text({%{"value" => %{"kind" => kind, "key" => key}}, _index} = start, body, indexed) do
     case find(indexed, kind, key, "end") do
       nil -> nil
@@ -209,15 +262,88 @@ defmodule AshPaper.Verify do
 
   defp page({mark, _index}), do: mark["page"]
 
-  defp compare(texts, marks, payload, clauses) do
+  defp compare(texts, marks, payload, clauses, bytes) do
     indexed = Enum.with_index(marks)
 
     results =
-      Enum.map(payload.field_order, &field(&1, payload, texts)) ++
+      Enum.map(payload.field_order, &field("", &1, payload, texts)) ++
         Enum.map(clauses, &clause(&1, texts)) ++
-        Enum.flat_map(payload.table_order, &table(&1, payload, texts, indexed))
+        Enum.flat_map(payload.table_order, &table("", &1, payload, texts, indexed)) ++
+        sections(payload.sections, texts, indexed, bytes)
 
     summarise(results)
+  end
+
+  defp sections(nil, _texts, _marks, _bytes), do: []
+
+  defp sections(sections, texts, marks, bytes) do
+    contents? = Enum.any?(marks, fn {m, _i} -> m["value"]["kind"] == "contents" end)
+    Enum.flat_map(sections, &section(&1, texts, marks, contents?)) ++ bookmarks(sections, bytes)
+  end
+
+  defp section(%{"key" => key, "heading" => heading} = s, texts, marks, contents?) do
+    case find(marks, "heading", key, "start") do
+      nil ->
+        [{:mismatch, :section, key}]
+
+      {mark, _i} ->
+        view = %{
+          fields: s["fields"],
+          field_order: s["field_order"],
+          tables: s["tables"],
+          table_order: s["table_order"],
+          columns: s["columns"]
+        }
+
+        prefix = key <> "/"
+
+        [heading(key, heading, texts)] ++
+          Enum.map(view.field_order, &field(prefix, &1, view, texts)) ++
+          Enum.flat_map(view.table_order, &table(prefix, &1, view, texts, marks)) ++
+          if(contents?, do: [contents(key, heading, mark["page"], texts)], else: [])
+    end
+  end
+
+  defp heading(key, expected, texts) do
+    with {:ok, text} <- block("heading", key, texts) do
+      if text == squash(expected), do: :ok, else: {:mismatch, :heading, key}
+    end
+  end
+
+  # An entry reads its heading's text, then the page that heading is on.
+  defp contents(key, heading, page, texts) do
+    case Map.fetch(texts, {"contents", key}) do
+      :error -> {:mismatch, :contents, key}
+      {:ok, nil} -> {:unmeasured, "contents", key}
+      {:ok, text} -> if entry?(text, heading, page), do: :ok, else: {:mismatch, :contents, key}
+    end
+  end
+
+  defp entry?(text, heading, page) do
+    number = " #{page}"
+    size = byte_size(text) - byte_size(number)
+
+    size >= 0 and binary_part(text, size, byte_size(number)) == number and
+      squash(binary_part(text, 0, size)) == squash(heading)
+  end
+
+  defp bookmarks(sections, bytes) do
+    case Text.outline(bytes) do
+      {:ok, titles} ->
+        expected = Enum.map(sections, &{&1["key"], &1["heading"]})
+
+        for i <- 0..(max(length(expected), length(titles)) - 1)//1 do
+          {key, heading} = Enum.at(expected, i, {"outline/#{i}", nil})
+          title = Enum.at(titles, i)
+
+          if heading && title && squash(title) == squash(heading),
+            do: :ok,
+            else: {:mismatch, :bookmark, key}
+        end
+
+      {:error, _reason} ->
+        [{:unmeasured, "bookmark", "outline"}]
+    end
   end
 
   defp summarise([]), do: %{status: :unmeasured, problems: [:nothing_to_check], checked: 0}
@@ -235,11 +361,11 @@ defmodule AshPaper.Verify do
     %{status: status, problems: problems, checked: length(results)}
   end
 
-  defp field(key, payload, texts) do
-    with {:ok, text} <- block("field", key, texts) do
+  defp field(prefix, key, payload, texts) do
+    with {:ok, text} <- block("field", prefix <> key, texts) do
       if String.contains?(text, squash(payload.fields[key])),
         do: :ok,
-        else: {:mismatch, :field, key}
+        else: {:mismatch, :field, prefix <> key}
     end
   end
 
@@ -249,29 +375,31 @@ defmodule AshPaper.Verify do
     end
   end
 
-  defp table(name, payload, texts, marks) do
+  # A table's blocks are keyed by its name, under its section's key when it is in one.
+  defp table(prefix, name, payload, texts, marks) do
     rows = payload.tables[name]
     columns = payload.columns[name]
+    keyed = prefix <> name
 
     found =
       Enum.count(marks, fn {m, _i} ->
-        m["value"]["kind"] == "row" and String.starts_with?(m["value"]["key"], name <> "/")
+        m["value"]["kind"] == "row" and String.starts_with?(m["value"]["key"], keyed <> "/")
       end)
 
     cond do
       found != length(rows) ->
-        [{:unmeasured, :table, name}]
+        [{:unmeasured, :table, keyed}]
 
-      exact?(name, marks) ->
+      exact?(keyed, marks) ->
         for {values, i} <- Enum.with_index(rows), column <- columns do
-          exact_cell("#{name}/#{i}/#{column}", values[column], texts)
+          exact_cell("#{keyed}/#{i}/#{column}", values[column], texts)
         end
 
       Enum.any?(rows, fn values -> Enum.any?(columns, &is_list(values[&1])) end) ->
-        [{:unmeasured, :table, name}]
+        [{:unmeasured, :table, keyed}]
 
       true ->
-        rows |> Enum.with_index() |> Enum.map(&row(&1, name, columns, texts))
+        rows |> Enum.with_index() |> Enum.map(&row(&1, keyed, columns, texts))
     end
   end
 
@@ -329,9 +457,11 @@ defmodule AshPaper.Verify do
 
   # The runs between two marks, a line at a time: runs on one line join as they were set,
   # lines join with one space.
-  defp collect(runs, {first_page, first_y}, {last_page, last_y}, tolerance) do
-    runs
-    |> Enum.filter(fn run ->
+  defp collect(runs, first, last, tolerance),
+    do: runs |> between(first, last, tolerance) |> lines()
+
+  defp between(runs, {first_page, first_y}, {last_page, last_y}, tolerance) do
+    Enum.filter(runs, fn run ->
       after_start = run.page > first_page or (run.page == first_page and run.top >= first_y - 3)
 
       before_end =
@@ -339,7 +469,6 @@ defmodule AshPaper.Verify do
 
       after_start and before_end
     end)
-    |> lines()
   end
 
   defp lines(runs) do

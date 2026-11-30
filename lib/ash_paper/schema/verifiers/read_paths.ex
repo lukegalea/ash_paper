@@ -3,7 +3,7 @@ defmodule AshPaper.Schema.Verifiers.ReadPaths do
 
   use Spark.Dsl.Verifier
 
-  alias AshPaper.Schema.{Field, Table}
+  alias AshPaper.Schema.{Field, Section, Table}
   alias Spark.Dsl.Transformer
   alias Spark.Error.DslError
 
@@ -25,9 +25,14 @@ defmodule AshPaper.Schema.Verifiers.ReadPaths do
     end
   end
 
+  # Names are unique at the top level and within each section.
   defp duplicates(entities) do
     names = Enum.map(entities, & &1.name)
-    for name <- Enum.uniq(names -- Enum.uniq(names)), do: "#{name} is declared twice"
+
+    for(name <- Enum.uniq(names -- Enum.uniq(names)), do: "#{name} is declared twice") ++
+      for %Section{} = section <- entities,
+          problem <- duplicates(section.fields ++ section.tables),
+          do: "#{section.name}: #{problem}"
   end
 
   defp paths(resource, entities) do
@@ -47,6 +52,18 @@ defmodule AshPaper.Schema.Verifiers.ReadPaths do
     case walk_to_many(resource, table.path || [table.name]) do
       {:ok, destination} -> Enum.flat_map(table.columns, &entity(destination, &1))
       {:error, message} -> ["#{table.name}: #{message}"]
+    end
+  end
+
+  defp entity(resource, %Section{} = section) do
+    case walk_to_many(resource, section.path || [section.name]) do
+      {:ok, destination} ->
+        heading = field_path(destination, section.heading, :heading)
+        nested = Enum.flat_map(section.fields ++ section.tables, &entity(destination, &1))
+        Enum.map(heading ++ nested, &"#{section.name}: #{&1}")
+
+      {:error, message} ->
+        ["#{section.name}: #{message}"]
     end
   end
 

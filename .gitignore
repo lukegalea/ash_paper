@@ -7,3 +7,4 @@
 /.host-path
 erl_crash.dump
 bin/dx
+/tmp/

@@ -39,6 +39,22 @@ defmodule AshPaper.Schema.Dsl do
     entities: [columns: [@column]]
   }
 
+  @section %Spark.Dsl.Entity{
+    name: :section,
+    target: AshPaper.Schema.Section,
+    args: [:name],
+    schema: [
+      name: [type: :atom, required: true],
+      path: [type: {:list, :atom}, doc: "Read path to the list. Defaults to the section's name."],
+      heading: [
+        type: {:list, :atom},
+        required: true,
+        doc: "Read path, from each row, to the section's heading: text that is not blank."
+      ]
+    ],
+    entities: [fields: [@field], tables: [@table]]
+  }
+
   @paper %Spark.Dsl.Section{
     name: :paper,
     schema: [
@@ -49,7 +65,7 @@ defmodule AshPaper.Schema.Dsl do
         doc: "The Ash resource read paths start from. Omit when the source is a plain map."
       ]
     ],
-    entities: [@field, @table]
+    entities: [@field, @table, @section]
   }
 
   use Spark.Dsl.Extension, sections: [@paper], verifiers: [AshPaper.Schema.Verifiers.ReadPaths]

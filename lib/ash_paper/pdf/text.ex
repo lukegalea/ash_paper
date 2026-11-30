@@ -36,6 +36,65 @@ defmodule AshPaper.Pdf.Text do
     {:unreadable, why} -> {:error, {:unreadable, why}}
   end
 
+  @max_bookmarks 10_000
+
+  @doc """
+  The titles of the document's bookmarks (its outline), depth first. A document without an
+  outline has none. It fails closed: a title it cannot decode, an outline item that is not a
+  dictionary, an item reached twice or more than #{@max_bookmarks} items is an error, never a
+  missing title.
+  """
+  @spec outline(binary()) :: {:ok, [String.t()]} | {:error, term()}
+  def outline(bytes) do
+    with {:ok, doc} <- Reader.read(bytes) do
+      case Reader.resolve(doc, doc.trailer["Root"]) do
+        %{"Outlines" => outlines} -> {:ok, outline_titles(doc, Reader.resolve(doc, outlines))}
+        %{} -> {:ok, []}
+        _no_root -> {:error, {:unreadable, :no_catalog}}
+      end
+    end
+  catch
+    {:unreadable, why} -> {:error, {:unreadable, why}}
+  end
+
+  defp outline_titles(doc, %{"First" => first}),
+    do: doc |> bookmarks(first, {[], MapSet.new()}) |> elem(0) |> Enum.reverse()
+
+  defp outline_titles(_doc, %{}), do: []
+  defp outline_titles(_doc, _other), do: throw({:unreadable, :malformed_outline})
+
+  # Depth first: an item, its children, then its next sibling.
+  defp bookmarks(_doc, nil, acc), do: acc
+
+  defp bookmarks(doc, ref, {titles, seen}) do
+    if MapSet.member?(seen, ref) or MapSet.size(seen) >= @max_bookmarks,
+      do: throw({:unreadable, :malformed_outline})
+
+    case Reader.resolve(doc, ref) do
+      %{"Title" => {:string, title}} = item ->
+        acc = bookmarks(doc, item["First"], {[title(title) | titles], MapSet.put(seen, ref)})
+        bookmarks(doc, item["Next"], acc)
+
+      _other ->
+        throw({:unreadable, :malformed_outline})
+    end
+  end
+
+  # A text string: UTF-16BE behind its byte order mark, or printable ASCII (where
+  # PDFDocEncoding and ASCII agree). Anything else is not guessed at.
+  defp title(<<0xFE, 0xFF, utf16::binary>>) do
+    case :unicode.characters_to_binary(utf16, {:utf16, :big}, :utf8) do
+      title when is_binary(title) -> title
+      _invalid -> throw({:unreadable, :undecoded_title})
+    end
+  end
+
+  defp title(bytes) do
+    if bytes =~ ~r/\A[\x20-\x7E]*\z/,
+      do: bytes,
+      else: throw({:unreadable, :undecoded_title})
+  end
+
   @doc "The decoded content streams of every page, in order."
   @spec page_streams(binary()) :: {:ok, [binary()]} | {:error, term()}
   def page_streams(bytes) do

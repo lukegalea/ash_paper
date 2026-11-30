@@ -11,9 +11,10 @@ The stored bytes are the record. A render is pure given its pins, so the same in
 
 ## The axes
 
-- **Schema**: a Spark DSL naming the read paths a document may use (`field`, `table`). Verified against the source resource.
+- **Schema**: a Spark DSL naming the read paths a document may use (`field`, `table`, `section`). Verified against
+  the source resource.
 - **Layout**: host-owned Typst source. It is linted and locked by hash. It imports the kernel's `paper.typ`, and
-  may import its opt-in `paper-exact.typ`.
+  may import its opt-in `paper-exact.typ` and `paper-sections.typ`.
 - **Theme**: typed tokens (fonts, colours, sizes). Never Typst. Optional look tokens (text and muted colours,
   heading size, baseline-to-baseline line spacing, paragraph spacing, a title rule, table rules and header) let
   a theme be hand-authored from measurements of a real document; a theme that sets none of them hashes and lays
@@ -47,6 +48,9 @@ What each check proves:
 - **Table cell** (`paper-exact-table`, opt-in): each cell reads exactly its value. A cell is read inside its own
   column, from its row's top down to the next row, so wrapped neighbouring cells cannot mix. A row moves whole to
   the next page rather than split; a row taller than a page reads back `:unmeasured`.
+- **Section** (`paper-sections.typ`, opt-in): its heading reads exactly the section's heading, and its fields and
+  tables are read by the rules above. A section the document does not print fails. Each contents entry reads
+  exactly its heading and the page that heading is on, and the PDF's bookmarks equal the headings in order.
 
 ### Exact tables
 
@@ -64,6 +68,39 @@ A layout that imports `paper-exact.typ` also pins it (`"paper_lib:paper-exact.ty
 that does not renders, pins and reads back exactly as before. In such a table a column may be of type `:runs`: a
 list of strings and `{:strong, string}`, printed with the strong runs in bold and compared as their joined text.
 `paper-table` does not print runs, so a table of runs read by the row rule is `:unmeasured`.
+
+### Sections
+
+A schema declares a section over a list; each row becomes a heading over its own fields and tables:
+
+```elixir
+section :chapters do
+  heading [:title]
+  field :goal, :text, label: [en: "Goal", fr: "But"]
+
+  table :steps do
+    field :action, :runs, label: "Action"
+    field :result, :text, label: "Result"
+  end
+end
+```
+
+A layout prints them, and a contents list, with the kernel's third library file:
+
+```typst
+#import "paper.typ": *
+#import "paper-sections.typ": paper-sections, paper-outline
+#show: paper-setup
+#paper-title()
+#paper-outline()
+#paper-sections()
+#paper-finish()
+```
+
+Each heading is an outlined level-2 heading, so the PDF gets a bookmark for it; the title stays out of the outline.
+The bookmarks must be exactly the sections' headings, so a layout that adds outlined headings of its own fails
+read-back. `paper-section(i)` prints one section, for a layout that places them itself. Section tables are exact
+tables. A schema without a section, and a layout that does not import the file, are unchanged.
 
 ## Storing a render and coming back to it
 

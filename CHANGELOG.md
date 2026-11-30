@@ -18,6 +18,28 @@
   layout that imports it pins the file as `"paper_lib:paper-exact.typ"`. A layout that does not import it renders
   under the same pins, document id and bytes as before (pinned in `test/exact_table_test.exs`).
 - `AshPaper.Pdf.Text` runs carry their font's PostScript name (`font`, without the subset tag). Additive.
+- **Sections, headings and contents, opt-in.** A schema may declare `section :name do heading [...]; field ...;
+  table ... end` over a list path: each row of the list becomes one section, a heading over its own fields and
+  tables. `AshPaper.Payload` then carries `sections`, every row of every section in declaration order, each a
+  string-keyed map holding its `"key"` (`"<section>/<index>"`), `"heading"`, and its fields and tables shaped as
+  the payload's own; their facts are under `facts["sections"]`. The new kernel file `priv/typst/paper-sections.typ`
+  gives `paper-sections()` and `paper-section(i)`, which print each section's heading as an outlined level-2
+  heading (so the PDF has a bookmark for it) over its fields and exact tables, and `paper-outline()`, a contents
+  list giving each printed heading's text and page, linked to it.
+- Read-back of a payload with sections: a **heading** reads exactly the section's heading; the section's fields
+  and tables are read by the existing rules, keyed under the section's key (`"field:chapters/0/goal"`,
+  `"cell:chapters/0/steps/1/action"`); a section the document does not print fails as
+  `{:mismatch, :section, key}`; each **contents** entry reads exactly its heading, then the page its heading's
+  mark is on (the entry's `"page"` mark tells the number from the heading's text); and the PDF's **bookmarks**,
+  depth first, equal the sections' headings in order (`{:mismatch, :bookmark, key}`). An outline the reader
+  cannot decode, a heading whose marks are on two pages, or a contents entry without its page mark is
+  `:unmeasured`. `AshPaper.Verify.blocks/3` also returns `"heading:..."` and `"contents:..."` blocks, and
+  `AshPaper.Pdf.Text.outline/1` returns a PDF's bookmark titles.
+- The layout lint accepts `#import "paper-sections.typ"`. A render pins every opt-in file its layout imports and
+  the opt-in files those import in turn, so a layout that imports `paper-sections.typ` pins it and
+  `paper-exact.typ`. A schema without a section hashes, builds its payload and document, and keys its payload hash
+  exactly as before; a layout that imports neither file renders under the same pins, document id and bytes
+  (pinned in `test/sections_test.exs`).
 
 - **Contract change: `AshPaper.Fragment.Run` carries the render record's last three fields and
   turns errors into problems.** The fragment now declares `payload_hash_key` (nullable sensitive
