@@ -27,6 +27,9 @@ defmodule AshPaper.Schema do
         end
       end
 
+  A section may also print figures: `figures [:shots]` reads, from each row, a list of figures
+  (see `AshPaper.Payload` for their shape, and `AshPaper.Render` for their bytes).
+
   Paths are checked against `resource` at compile time. A plain-map source has no resource,
   so its paths are checked when the payload is built.
   """
@@ -79,14 +82,18 @@ defmodule AshPaper.Schema do
     end
   end
 
-  defp section_shape(%Section{} = s),
-    do: %{
+  # A section without figures hashes as it did before figures existed.
+  defp section_shape(%Section{} = s) do
+    shape = %{
       name: s.name,
       path: s.path,
       heading: s.heading,
       fields: Enum.map(s.fields, &field_shape/1),
       tables: Enum.map(s.tables, &table_shape/1)
     }
+
+    if s.figures, do: Map.put(shape, :figures, s.figures), else: shape
+  end
 
   defp table_shape(%Table{} = t),
     do: %{name: t.name, path: t.path, columns: Enum.map(t.columns, &field_shape/1)}

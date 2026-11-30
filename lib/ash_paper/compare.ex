@@ -115,7 +115,8 @@ defmodule AshPaper.Compare do
 
   @doc """
   Compares `baseline` with `candidate`. `opts` are the render options
-  (`AshPaper.Render.render/5`: `max_pages:` and `timeout_ms:` are required), plus `expect:`,
+  (`AshPaper.Render.render/5`: `max_pages:` and `timeout_ms:` are required, and a document with
+  figures takes `figures:` and `max_figure_pixels:`, which its read-back uses too), plus `expect:`,
   the block ids the candidate is expected to touch (or `:all`), when the derived ones will not
   do, and `allow_unrecorded: true` to compare a baseline that records nothing.
 
@@ -339,7 +340,7 @@ defmodule AshPaper.Compare do
          baseline = if(record.digest || record.blocks, do: :reproduced, else: :unrecorded),
          {:ok, changed} <- apply_candidate(candidate, inputs, baseline),
          {:ok, after_render} <- render(changed, opts, :render, {:failed, baseline}),
-         :ok <- read_back(after_render, changed, baseline),
+         :ok <- read_back(after_render, changed, baseline, opts),
          {:ok, after_read} <- blocks(after_render, changed, {:failed, baseline}, :unreadable) do
       expected = expect || expected(inputs, changed)
       diff(before, after_read, expected, baseline)
@@ -377,13 +378,14 @@ defmodule AshPaper.Compare do
     end
   end
 
-  defp read_back(rendered, inputs, baseline) do
+  defp read_back(rendered, inputs, baseline, opts) do
     case Verify.read_back(
            rendered.bytes,
            rendered.marks,
            inputs.payload,
            inputs.clauses,
-           inputs.theme
+           inputs.theme,
+           Keyword.take(opts, [:max_figure_pixels])
          ) do
       %{status: :passed} ->
         :ok

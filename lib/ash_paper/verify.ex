@@ -38,12 +38,21 @@ defmodule AshPaper.Verify do
     one (`{:mismatch, :bookmark, key}`, or `"outline/<n>"` for a bookmark past the last
     section). An outline the reader cannot decode is `:unmeasured`.
 
+  A section's **figures** (`paper-figures.typ`) are compared by their pixels, never their file
+  bytes, since Typst re-encodes a PNG when it writes the PDF. Each declared figure
+  (`"figure:chapters/0/screen"`) must have its marks (a figure the document does not print fails),
+  exactly one image must be drawn between them (none, or an extra one, fails), and that image's
+  decoded pixels, its samples and soft mask as RGBA, must hash to the figure's `raster`
+  (`AshPaper.Raster.hash/1`), or it fails. An image the reader cannot decode, or one past the
+  `max_figure_pixels:` bound, is `:unmeasured`; a payload with figures read back without that
+  bound is `:unmeasured` too (`{:unmeasured, :max_figure_pixels, :not_given}`).
+
   Every comparison is on squashed text (`squash/1`): spacing is not compared, words and their
   order are.
   """
 
   alias AshPaper.{Payload, Theme}
-  alias AshPaper.Pdf.Text
+  alias AshPaper.Pdf.{Image, Text}
 
   @type outcome :: %{
           status: :passed | :failed | :unmeasured,
@@ -56,7 +65,8 @@ defmodule AshPaper.Verify do
 
   Each block is under the id `"<kind>:<key>"` (`"field:vendor"`, `"clause:intro"`,
   `"row:lines/0"`, for a `paper-exact-table`, `"cell:steps/0/action"`, and for sections,
-  `"heading:chapters/0"` and `"contents:chapters/0"`) and holds the page
+  `"heading:chapters/0"`, `"contents:chapters/0"` and `"figure:chapters/0/screen"`, whose
+  text is what text lies between its marks, normally none) and holds the page
   its start mark is on and its text: the runs inside the body region from its start mark to its
   end mark (a table row: to the next row or the table's end; a cell: within the cell's
   horizontal extent, as `read_back/5` reads it), a line at a time, lines joined by one space.
@@ -80,15 +90,20 @@ defmodule AshPaper.Verify do
           furniture: String.t()
         }
 
-  @kinds ["field", "clause", "row", "cell", "heading", "contents"]
+  @kinds ["field", "clause", "row", "cell", "heading", "contents", "figure"]
 
-  @spec read_back(binary(), [map()], Payload.t(), [map()], Theme.t()) :: outcome()
-  def read_back(bytes, marks, %Payload{} = payload, clauses, %Theme{} = theme) do
-    case Text.runs(bytes) do
-      {:ok, runs, heights} ->
-        {body, _furniture} = split_body(runs, heights, theme)
+  @doc """
+  Reads `bytes` back against what rendered them. `opts`: `max_figure_pixels:`, the bound on the
+  pixels decoded for each figure, which a payload with figures needs.
+  """
+  @spec read_back(binary(), [map()], Payload.t(), [map()], Theme.t(), keyword()) :: outcome()
+  def read_back(bytes, marks, %Payload{} = payload, clauses, %Theme{} = theme, opts \\ []) do
+    case Text.scan(bytes) do
+      {:ok, scanned} ->
+        {body, _furniture} = split_body(scanned.runs, scanned.heights, theme)
         texts = for b <- located(body, marks), into: %{}, do: {{b.kind, b.key}, b.text}
-        compare(texts, marks, payload, clauses, bytes)
+        drawn = Map.put(scanned, :max_pixels, Keyword.get(opts, :max_figure_pixels))
+        compare(texts, marks, payload, clauses, bytes, drawn)
 
       {:error, reason} ->
         %{status: :unmeasured, problems: [{:unreadable, reason}], checked: 0}
@@ -262,23 +277,78 @@ defmodule AshPaper.Verify do
 
   defp page({mark, _index}), do: mark["page"]
 
-  defp compare(texts, marks, payload, clauses, bytes) do
+  defp compare(texts, marks, payload, clauses, bytes, drawn) do
     indexed = Enum.with_index(marks)
 
     results =
       Enum.map(payload.field_order, &field("", &1, payload, texts)) ++
         Enum.map(clauses, &clause(&1, texts)) ++
         Enum.flat_map(payload.table_order, &table("", &1, payload, texts, indexed)) ++
-        sections(payload.sections, texts, indexed, bytes)
+        sections(payload.sections, texts, indexed, bytes, drawn)
 
     summarise(results)
   end
 
-  defp sections(nil, _texts, _marks, _bytes), do: []
+  defp sections(nil, _texts, _marks, _bytes, _drawn), do: []
 
-  defp sections(sections, texts, marks, bytes) do
+  defp sections(sections, texts, marks, bytes, drawn) do
     contents? = Enum.any?(marks, fn {m, _i} -> m["value"]["kind"] == "contents" end)
-    Enum.flat_map(sections, &section(&1, texts, marks, contents?)) ++ bookmarks(sections, bytes)
+
+    Enum.flat_map(sections, &section(&1, texts, marks, contents?)) ++
+      bookmarks(sections, bytes) ++ figures(sections, marks, drawn)
+  end
+
+  # Every declared figure, whether or not its section printed.
+  defp figures(sections, marks, drawn) do
+    case for(
+           s <- sections,
+           f <- s["figures"] || [],
+           do: {s["key"] <> "/" <> f["key"], f["raster"]}
+         ) do
+      [] ->
+        []
+
+      _declared when not is_integer(drawn.max_pixels) ->
+        [{:unmeasured, :max_figure_pixels, :not_given}]
+
+      declared ->
+        Enum.map(declared, &figure(&1, marks, drawn))
+    end
+  end
+
+  # Its marks, exactly one image drawn between them, and that image's pixels.
+  defp figure({key, raster}, marks, drawn) do
+    case {find(marks, "figure", key, "start"), find(marks, "figure", key, "end")} do
+      {nil, _stop} ->
+        {:mismatch, :figure, key}
+
+      {_start, nil} ->
+        {:unmeasured, "figure", key}
+
+      {start, stop} ->
+        case Enum.filter(drawn.images, &inside?(&1, position(start), position(stop))) do
+          [image] -> pixels(key, raster, image, drawn)
+          _none_or_more -> {:mismatch, :figure, key}
+        end
+    end
+  end
+
+  defp pixels(key, raster, image, drawn) do
+    case Image.raster_hash(drawn.doc, image.ref, drawn.max_pixels) do
+      {:ok, ^raster} -> :ok
+      {:ok, _other} -> {:mismatch, :figure, key}
+      {:error, _reason} -> {:unmeasured, "figure", key}
+    end
+  end
+
+  defp inside?(image, {first_page, first_y}, {last_page, last_y}) do
+    after_start =
+      image.page > first_page or (image.page == first_page and image.top >= first_y - 1)
+
+    before_end =
+      image.page < last_page or (image.page == last_page and image.bottom <= last_y + 1)
+
+    after_start and before_end
   end
 
   defp section(%{"key" => key, "heading" => heading} = s, texts, marks, contents?) do

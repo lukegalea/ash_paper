@@ -40,6 +40,25 @@
   `paper-exact.typ`. A schema without a section hashes, builds its payload and document, and keys its payload hash
   exactly as before; a layout that imports neither file renders under the same pins, document id and bytes
   (pinned in `test/sections_test.exs`).
+- **Figures, opt-in.** A section may declare `figures [...]`, a read path to each row's list of figures: maps
+  with `key`, `digest` (SHA-256 of the PNG bytes), `raster` (`AshPaper.Raster.hash/1` of its pixels), `alt` and
+  an optional `width` (percent of the text width, default 100). The payload's sections, and their facts, then
+  carry `"figures"`. The new kernel file `priv/typst/paper-figures.typ` gives `paper-section-figure(s, key)` and
+  `paper-section-figures(s)`, the one path that prints an image: by key, with the bytes read by digest. The lint
+  is unchanged and still refuses `image(` and `read(` in a layout.
+- `AshPaper.Render.render/5` takes `figures: %{digest => bytes}` and, when a payload has figures, requires
+  `max_figure_pixels:`. It refuses a digest mismatch, undeclared bytes, a declared figure without bytes, anything
+  but an 8-bit RGB or RGBA PNG that is not interlaced (an SVG is told to rasterise first), a PNG whose header
+  declares more pixels than the limit (nothing decoded), and pixel data that inflates past its declared size.
+- Read-back of a payload with figures: each figure's marks exist, exactly one image is drawn between them, and
+  its decoded pixels (samples and soft mask as RGBA) hash to the figure's `raster`; otherwise
+  `{:mismatch, :figure, key}`. An undecodable image, or one past the limit, is `{:unmeasured, "figure", key}`.
+  `AshPaper.Verify.read_back/6` takes `max_figure_pixels:`; without it, figures are
+  `{:unmeasured, :max_figure_pixels, :not_given}`. `AshPaper.Verify.blocks/3` also returns `"figure:..."`
+  blocks, and `AshPaper.Compare` passes `max_figure_pixels:` to the candidate's read-back. New public modules:
+  `AshPaper.Raster` (`hash/1`) and `AshPaper.Pdf.Image` (`raster_hash/3`).
+- A schema, payload, layout or render without figures is unchanged: schema hashes, payload hashes, document ids,
+  bytes and pins are pinned in `test/figures_test.exs`.
 
 - **Contract change: `AshPaper.Fragment.Run` carries the render record's last three fields and
   turns errors into problems.** The fragment now declares `payload_hash_key` (nullable sensitive

@@ -11,6 +11,14 @@ defmodule AshPaper.Payload do
   which names its blocks in read-back), its `"heading"`, and its `"fields"`, `"field_order"`,
   `"labels"`, `"tables"`, `"table_order"` and `"columns"`, shaped as the payload's own. Its facts
   are under `facts["sections"]`, each `%{"heading" => ..., "fields" => ..., "tables" => ...}`.
+
+  A section that declares `figures` also holds `"figures"`, in its facts as well: a list of
+  `%{"key", "digest", "raster", "alt", "width"}`, read from each row's list of maps with those
+  keys as atoms. `key` names the figure within its section (letters, digits, `-` and `_`, unique
+  in the row); `digest` is the lowercase hex SHA-256 of its PNG bytes and `raster` the hash of
+  its pixels (`AshPaper.Raster.hash/1`); `alt` is its alternative text, not blank; `width` is the
+  percentage of the text width it prints at, 1 to 100, and 100 when absent. A repeated key is
+  `{:duplicate, path}`.
   """
 
   alias AshPaper.{Format, Schema}
@@ -32,7 +40,8 @@ defmodule AshPaper.Payload do
   defstruct @enforce_keys ++ [sections: nil]
 
   @type t :: %__MODULE__{}
-  @type problem :: {:missing | :not_loaded | :no_currency | :wrong_type, String.t()}
+  @type problem ::
+          {:missing | :not_loaded | :no_currency | :wrong_type | :duplicate, String.t()}
 
   @spec build(module(), map(), keyword()) :: {:ok, t()} | {:error, [problem()]}
   def build(schema, source, opts) do
@@ -172,8 +181,11 @@ defmodule AshPaper.Payload do
     {fields, field_problems} = read_fields(section.fields, row, locale, prefix)
     tables = Enum.map(section.tables, &read_table(&1, row, locale, prefix))
 
+    {figures, figure_problems} = read_figures(section.figures, row, prefix)
+
     problems =
-      List.wrap(elem(heading, 1)) ++ field_problems ++ Enum.flat_map(tables, &elem(&1, 2))
+      List.wrap(elem(heading, 1)) ++
+        field_problems ++ Enum.flat_map(tables, &elem(&1, 2)) ++ figure_problems
 
     shown = %{
       "key" => "#{name(section)}/#{i}",
@@ -192,7 +204,78 @@ defmodule AshPaper.Payload do
       "tables" => tables_facts(tables)
     }
 
-    {{shown, facts}, problems}
+    {{with_figures(shown, figures), with_figures(facts, figures)}, problems}
+  end
+
+  # A section that declares no figures carries no figures key.
+  defp with_figures(map, nil), do: map
+  defp with_figures(map, figures), do: Map.put(map, "figures", figures)
+
+  defp read_figures(nil, _row, _prefix), do: {nil, []}
+
+  defp read_figures(path, row, prefix) do
+    case read_list(row, path, prefix <> "figures") do
+      {:ok, items} ->
+        read =
+          items
+          |> Enum.with_index()
+          |> Enum.map(fn {item, j} -> read_figure(item, "#{prefix}figures[#{j}].") end)
+
+        figures = for {figure, []} <- read, do: figure
+        {figures, Enum.flat_map(read, &elem(&1, 1)) ++ duplicate_keys(figures, items, prefix)}
+
+      {:error, problem} ->
+        {[], [problem]}
+    end
+  end
+
+  @figure_key ~r/\A[A-Za-z0-9_-]+\z/
+  @sha256 ~r/\A[0-9a-f]{64}\z/
+
+  # A figure: `key` names it within its section; `digest` is the SHA-256 of its PNG bytes and
+  # `raster` its pixels' hash (`AshPaper.Raster.hash/1`); `alt` is its alternative text; `width`
+  # is the percentage of the text width it prints at (default 100).
+  defp read_figure(item, reported) when is_map(item) do
+    checks = [
+      {"key", :key, &(is_binary(&1) and &1 =~ @figure_key)},
+      {"digest", :digest, &(is_binary(&1) and &1 =~ @sha256)},
+      {"raster", :raster, &(is_binary(&1) and &1 =~ @sha256)},
+      {"alt", :alt, &(is_binary(&1) and String.trim(&1) != "")}
+    ]
+
+    read =
+      for {name, key, valid?} <- checks do
+        case Map.get(item, key) do
+          nil ->
+            {name, {:missing, reported <> name}}
+
+          value ->
+            if valid?.(value), do: {name, value}, else: {name, {:wrong_type, reported <> name}}
+        end
+      end
+
+    width =
+      case Map.get(item, :width, 100) do
+        w when is_integer(w) and w in 1..100 -> {"width", w}
+        _other -> {"width", {:wrong_type, reported <> "width"}}
+      end
+
+    {figure, problems} = Enum.split_with(read ++ [width], fn {_name, v} -> not is_tuple(v) end)
+    {Map.new(figure), Enum.map(problems, &elem(&1, 1))}
+  end
+
+  defp read_figure(_item, reported),
+    do: {%{}, [{:wrong_type, String.trim_trailing(reported, ".")}]}
+
+  defp duplicate_keys(figures, items, prefix) do
+    if length(figures) == length(items) do
+      figures
+      |> Enum.with_index()
+      |> Enum.reject(fn {f, j} -> Enum.find_index(figures, &(&1["key"] == f["key"])) == j end)
+      |> Enum.map(fn {_f, j} -> {:duplicate, "#{prefix}figures[#{j}].key"} end)
+    else
+      []
+    end
   end
 
   defp read_heading({:ok, text}, reported) when is_binary(text) do

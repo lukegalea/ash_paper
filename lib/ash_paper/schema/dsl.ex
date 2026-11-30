@@ -50,6 +50,11 @@ defmodule AshPaper.Schema.Dsl do
         type: {:list, :atom},
         required: true,
         doc: "Read path, from each row, to the section's heading: text that is not blank."
+      ],
+      figures: [
+        type: {:list, :atom},
+        doc:
+          "Read path, from each row, to the section's figures: a list of maps, each with `key`, `digest`, `raster`, `alt` and optionally `width` (see `AshPaper.Payload`)."
       ]
     ],
     entities: [fields: [@field], tables: [@table]]

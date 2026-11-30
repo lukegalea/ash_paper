@@ -8,8 +8,10 @@ defmodule AshPaper.Layout do
 
   The lint runs at compile time. It is a backstop for code review, not a sandbox: the compile
   also runs with no filesystem beyond the kernel's own library and no system fonts. A layout may
-  import the kernel's `paper.typ` and its opt-in files, `paper-exact.typ` (exact tables) and
-  `paper-sections.typ` (sections, headings and contents; see `AshPaper.Verify`), and nothing else.
+  import the kernel's `paper.typ` and its opt-in files, `paper-exact.typ` (exact tables),
+  `paper-sections.typ` (sections, headings and contents) and `paper-figures.typ` (a section's
+  figures; see `AshPaper.Verify`), and nothing else. A layout never reads a file or an image
+  itself: a figure prints through `paper-section-figure`, which takes its bytes by digest.
   """
 
   @enforce_keys [:key, :version, :source, :hash]
@@ -28,7 +30,7 @@ defmodule AshPaper.Layout do
   ]
 
   # The kernel's own Typst library: `paper.typ`, and the opt-in files beside it.
-  @library ["paper.typ", "paper-exact.typ", "paper-sections.typ"]
+  @library ["paper.typ", "paper-exact.typ", "paper-sections.typ", "paper-figures.typ"]
 
   defmacro __using__(opts) do
     quote bind_quoted: [opts: opts] do

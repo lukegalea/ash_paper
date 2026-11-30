@@ -24,13 +24,36 @@ defmodule AshPaper.Pdf.Text do
           font: String.t() | nil
         }
 
+  @typedoc """
+  One image drawn: its page, the top and bottom of where it lands (from the top of the page),
+  and the reference of its image XObject.
+  """
+  @type image :: %{page: pos_integer(), top: float(), bottom: float(), ref: term()}
+
   @spec runs(binary()) :: {:ok, [run()], %{pos_integer() => number()}} | {:error, term()}
   def runs(bytes) do
+    with {:ok, scanned} <- scan(bytes), do: {:ok, scanned.runs, scanned.heights}
+  end
+
+  @doc false
+  # Every page's runs and the images it draws, with the parsed document they reference.
+  @spec scan(binary()) ::
+          {:ok, %{doc: Reader.doc(), runs: [run()], images: [image()], heights: map()}}
+          | {:error, term()}
+  def scan(bytes) do
     with {:ok, doc} <- Reader.read(bytes),
          {:ok, pages} <- Reader.pages(doc) do
       numbered = Enum.with_index(pages, 1)
       heights = Map.new(numbered, fn {page, n} -> {n, height(page)} end)
-      {:ok, Enum.flat_map(numbered, &page_runs(doc, &1, heights)), heights}
+      drawn = Enum.map(numbered, &page_runs(doc, &1, heights))
+
+      {:ok,
+       %{
+         doc: doc,
+         runs: Enum.flat_map(drawn, &elem(&1, 0)),
+         images: Enum.flat_map(drawn, &elem(&1, 1)),
+         heights: heights
+       }}
     end
   catch
     {:unreadable, why} -> {:error, {:unreadable, why}}
@@ -126,16 +149,28 @@ defmodule AshPaper.Pdf.Text do
       font: nil,
       size: 0,
       ops: [],
-      runs: []
+      runs: [],
+      images: []
     }
 
-    page.contents
-    |> Enum.reduce(start, fn ref, state -> interpret(stream!(doc, ref), state, context) end)
-    |> Map.fetch!(:runs)
-    |> Enum.reverse()
-    |> Enum.map(
-      &%{page: number, x: &1.x, top: heights[number] - &1.y, text: &1.text, font: &1.font}
-    )
+    height = heights[number]
+
+    state =
+      Enum.reduce(page.contents, start, fn ref, state ->
+        interpret(stream!(doc, ref), state, context)
+      end)
+
+    runs =
+      state.runs
+      |> Enum.reverse()
+      |> Enum.map(&%{page: number, x: &1.x, top: height - &1.y, text: &1.text, font: &1.font})
+
+    images =
+      state.images
+      |> Enum.reverse()
+      |> Enum.map(&%{page: number, top: height - &1.high, bottom: height - &1.low, ref: &1.ref})
+
+    {runs, images}
   end
 
   defp interpret(stream, state, context) do
@@ -254,10 +289,17 @@ defmodule AshPaper.Pdf.Text do
   defp exec("TJ", [list], state, context) when is_list(list),
     do: show(state, for({:string, part} <- list, into: "", do: part), context)
 
+  # An image fills the unit square under the current matrix; record its vertical extent.
   defp exec("Do", [{:name, name}], state, context) do
     case Reader.dict_of(context.doc, context.xobjects[name]) do
-      %{"Subtype" => {:name, "Image"}} -> state
-      _other -> throw({:unreadable, {:form_xobject, name}})
+      %{"Subtype" => {:name, "Image"}} ->
+        {_a, b, _c, d, _e, f} = state.ctm
+        ys = [f, b + f, d + f, b + d + f]
+        image = %{low: Enum.min(ys), high: Enum.max(ys), ref: context.xobjects[name]}
+        %{state | images: [image | state.images]}
+
+      _other ->
+        throw({:unreadable, {:form_xobject, name}})
     end
   end
 

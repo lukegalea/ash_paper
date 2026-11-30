@@ -59,8 +59,12 @@ defmodule AshPaper.Schema.Verifiers.ReadPaths do
     case walk_to_many(resource, section.path || [section.name]) do
       {:ok, destination} ->
         heading = field_path(destination, section.heading, :heading)
+
+        figures =
+          if section.figures, do: field_path(destination, section.figures, :figures), else: []
+
         nested = Enum.flat_map(section.fields ++ section.tables, &entity(destination, &1))
-        Enum.map(heading ++ nested, &"#{section.name}: #{&1}")
+        Enum.map(heading ++ figures ++ nested, &"#{section.name}: #{&1}")
 
       {:error, message} ->
         ["#{section.name}: #{message}"]
