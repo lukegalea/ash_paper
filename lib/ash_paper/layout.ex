@@ -7,7 +7,9 @@ defmodule AshPaper.Layout do
       end
 
   The lint runs at compile time. It is a backstop for code review, not a sandbox: the compile
-  also runs with no filesystem beyond the kernel's own library and no system fonts.
+  also runs with no filesystem beyond the kernel's own library and no system fonts. A layout may
+  import the kernel's `paper.typ` and its opt-in `paper-exact.typ` (exact tables, see
+  `AshPaper.Verify`), and nothing else.
   """
 
   @enforce_keys [:key, :version, :source, :hash]
@@ -24,6 +26,9 @@ defmodule AshPaper.Layout do
     {~r/\b(json|yaml|toml|csv|xml|cbor|image)\s*\(/, "file access"},
     {~r/\binclude\s+"/, "include"}
   ]
+
+  # The kernel's own Typst library: `paper.typ`, and the opt-in files beside it.
+  @library ["paper.typ", "paper-exact.typ"]
 
   defmacro __using__(opts) do
     quote bind_quoted: [opts: opts] do
@@ -61,16 +66,28 @@ defmodule AshPaper.Layout do
     forbidden =
       for {pattern, name} <- @forbidden, Regex.match?(pattern, source), do: "forbids #{name}"
 
-    imports =
-      Regex.scan(~r/#?\bimport\s+"([^"]+)"/, source, capture: :all_but_first) |> List.flatten()
-
-    bad_imports = for name <- imports, name != "paper.typ", do: "imports #{name}"
+    bad_imports = for name <- imports(source), name not in @library, do: "imports #{name}"
 
     finish =
       if Regex.match?(~r/paper-finish\(\)/, source), do: [], else: ["never calls paper-finish()"]
 
     forbidden ++ bad_imports ++ finish
   end
+
+  # The opt-in library files a layout imports. A render pins each, so a layout that imports none
+  # renders under exactly the pins it always had.
+  @doc false
+  @spec opt_in_files(t()) :: [String.t()]
+  def opt_in_files(%__MODULE__{source: source}) do
+    source
+    |> imports()
+    |> Enum.filter(&(&1 in @library and &1 != "paper.typ"))
+    |> Enum.uniq()
+    |> Enum.sort()
+  end
+
+  defp imports(source),
+    do: Regex.scan(~r/#?\bimport\s+"([^"]+)"/, source, capture: :all_but_first) |> List.flatten()
 
   @spec of(module() | t()) :: t()
   def of(%__MODULE__{} = layout), do: layout

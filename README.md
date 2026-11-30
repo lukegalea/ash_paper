@@ -12,7 +12,8 @@ The stored bytes are the record. A render is pure given its pins, so the same in
 ## The axes
 
 - **Schema**: a Spark DSL naming the read paths a document may use (`field`, `table`). Verified against the source resource.
-- **Layout**: host-owned Typst source. It is linted and locked by hash.
+- **Layout**: host-owned Typst source. It is linted and locked by hash. It imports the kernel's `paper.typ`, and
+  may import its opt-in `paper-exact.typ`.
 - **Theme**: typed tokens (fonts, colours, sizes). Never Typst. Optional look tokens (text and muted colours,
   heading size, baseline-to-baseline line spacing, paragraph spacing, a title rule, table rules and header) let
   a theme be hand-authored from measurements of a real document; a theme that sets none of them hashes and lays
@@ -35,7 +36,34 @@ fails the render.
 After rendering, the PDF is read back and each labelled block is checked against the payload. Each block comes
 out `:passed`, `:failed` or `:unmeasured`. The reader handles only Type0 fonts and refuses form XObjects.
 `AshPaper.Verify.blocks/3` returns the text of each block as the read-back reads it, so two renders can be compared
-block by block.
+block by block. Spacing is never compared; words and their order are.
+
+What each check proves:
+
+- **Field**: the field's block contains its value.
+- **Clause**: the clause's block reads exactly the clause's text.
+- **Table row** (`paper-table`): the row contains its cells' values in column order. Text added around or between
+  them still passes.
+- **Table cell** (`paper-exact-table`, opt-in): each cell reads exactly its value. A cell is read inside its own
+  column, from its row's top down to the next row, so wrapped neighbouring cells cannot mix. A row moves whole to
+  the next page rather than split; a row taller than a page reads back `:unmeasured`.
+
+### Exact tables
+
+A layout opts in by importing the kernel's second library file and rendering the table with it:
+
+```typst
+#import "paper.typ": *
+#import "paper-exact.typ": paper-exact-table
+#show: paper-setup
+#paper-exact-table("steps")
+#paper-finish()
+```
+
+A layout that imports `paper-exact.typ` also pins it (`"paper_lib:paper-exact.typ"` in the render's pins); a layout
+that does not renders, pins and reads back exactly as before. In such a table a column may be of type `:runs`: a
+list of strings and `{:strong, string}`, printed with the strong runs in bold and compared as their joined text.
+`paper-table` does not print runs, so a table of runs read by the row rule is `:unmeasured`.
 
 ## Storing a render and coming back to it
 

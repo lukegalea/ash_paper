@@ -12,7 +12,17 @@ defmodule AshPaper.Pdf.Text do
   @identity {1, 0, 0, 1, 0, 0}
   @unimplemented ~w(' " T* TD TL)
 
-  @type run :: %{page: pos_integer(), top: float(), x: float(), text: String.t()}
+  @typedoc """
+  One shown string: its page, its baseline from the top of the page, its start, its text, and
+  its font's PostScript name without a subset tag (`"Carlito-Bold"`).
+  """
+  @type run :: %{
+          page: pos_integer(),
+          top: float(),
+          x: float(),
+          text: String.t(),
+          font: String.t() | nil
+        }
 
   @spec runs(binary()) :: {:ok, [run()], %{pos_integer() => number()}} | {:error, term()}
   def runs(bytes) do
@@ -64,7 +74,9 @@ defmodule AshPaper.Pdf.Text do
     |> Enum.reduce(start, fn ref, state -> interpret(stream!(doc, ref), state, context) end)
     |> Map.fetch!(:runs)
     |> Enum.reverse()
-    |> Enum.map(&%{page: number, x: &1.x, top: heights[number] - &1.y, text: &1.text})
+    |> Enum.map(
+      &%{page: number, x: &1.x, top: heights[number] - &1.y, text: &1.text, font: &1.font}
+    )
   end
 
   defp interpret(stream, state, context) do
@@ -83,13 +95,16 @@ defmodule AshPaper.Pdf.Text do
 
   defp decoder(doc, name, ref) do
     case Reader.resolve(doc, ref) do
-      %{"Subtype" => {:name, "Type0"}, "ToUnicode" => to_unicode} ->
-        doc |> stream!(to_unicode) |> cmap() |> nonempty(name)
+      %{"Subtype" => {:name, "Type0"}, "ToUnicode" => to_unicode} = font ->
+        %{cmap: doc |> stream!(to_unicode) |> cmap() |> nonempty(name), name: base_name(font)}
 
       _other ->
         throw({:unreadable, {:unsupported_font, name}})
     end
   end
+
+  defp base_name(%{"BaseFont" => {:name, base}}), do: String.replace(base, ~r/^[A-Z]{6}\+/, "")
+  defp base_name(_font), do: nil
 
   defp nonempty(map, name) when map_size(map) == 0, do: throw({:unreadable, {:empty_cmap, name}})
   defp nonempty(map, _name), do: map
@@ -193,15 +208,15 @@ defmodule AshPaper.Pdf.Text do
     do: throw({:unreadable, :odd_length_string})
 
   defp show(state, bytes, context) do
-    cmap = Map.get(context.fonts, state.font) || throw({:unreadable, {:unknown_font, state.font}})
+    font = Map.get(context.fonts, state.font) || throw({:unreadable, {:unknown_font, state.font}})
 
     text =
       for <<code::16 <- bytes>>, into: "" do
-        Map.get(cmap, code) || throw({:unreadable, {:unmapped_code, code}})
+        Map.get(font.cmap, code) || throw({:unreadable, {:unmapped_code, code}})
       end
 
     {_a, _b, _c, _d, x, y} = concat(state.tm, state.ctm)
-    %{state | runs: [%{x: x, y: y, text: text} | state.runs]}
+    %{state | runs: [%{x: x, y: y, text: text, font: font.name} | state.runs]}
   end
 
   defp concat({a1, b1, c1, d1, e1, f1}, {a2, b2, c2, d2, e2, f2}) do

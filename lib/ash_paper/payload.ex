@@ -1,7 +1,9 @@
 defmodule AshPaper.Payload do
   @moduledoc """
   The values of one document, frozen. `fields` and `tables` are display strings, which let it
-  be re-rendered. `facts` are the same values typed, which let a later requirement be replayed.
+  be re-rendered; a table column of type `:runs` holds a list of runs instead, each
+  `%{"text" => text, "strong" => boolean}`, from a source list of strings (plain) and
+  `{:strong, string}`. `facts` are the same values typed, which let a later requirement be replayed.
   A required value that is absent is an error naming it, so a caller can ask for it.
   """
 
@@ -135,6 +137,13 @@ defmodule AshPaper.Payload do
       else: {:error, {:wrong_type, reported}}
   end
 
+  defp convert(%Field{type: :runs}, value, _source, _locale, reported) do
+    case runs(value) do
+      {:ok, runs} -> {:ok, {last(reported), runs, runs}}
+      :error -> {:error, {:wrong_type, reported}}
+    end
+  end
+
   defp convert(%Field{type: :date}, %Date{} = date, _source, locale, reported),
     do: {:ok, {last(reported), Format.date(date, locale), Date.to_iso8601(date)}}
 
@@ -167,6 +176,23 @@ defmodule AshPaper.Payload do
   end
 
   defp convert(_field, _value, _source, _locale, reported), do: {:error, {:wrong_type, reported}}
+
+  # A non-empty list of runs, each a string (plain) or `{:strong, string}`, whose joined text is
+  # not blank.
+  defp runs(value) when is_list(value) and value != [] do
+    runs =
+      Enum.map(value, fn
+        text when is_binary(text) -> %{"text" => text, "strong" => false}
+        {:strong, text} when is_binary(text) -> %{"text" => text, "strong" => true}
+        _other -> nil
+      end)
+
+    if nil in runs or String.trim(Enum.map_join(runs, & &1["text"])) == "",
+      do: :error,
+      else: {:ok, runs}
+  end
+
+  defp runs(_value), do: :error
 
   defp last(reported), do: reported |> String.split(".") |> List.last()
 

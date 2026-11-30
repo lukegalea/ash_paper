@@ -5,6 +5,23 @@ defmodule AshPaper.Verify do
   A text search alone proves presence, not position: swapped dates would pass it. Page
   furniture is outside the body region and is not compared. The outcome has three values on
   purpose: a check that could not run is `:unmeasured`, never a pass.
+
+  What each block's check proves:
+
+  - a **field** block contains the field's value;
+  - a **clause** block's text equals the clause's text;
+  - a **row** of a table rendered by `paper-table` contains its cells' values in column order.
+    Text inserted between or around them still passes;
+  - a **cell** of a table rendered by `paper-exact-table` (`paper-exact.typ`) equals its payload
+    value: the runs inside the cell's own horizontal extent, from its row's start mark down to the
+    next row (or the table's end), compared with the value's text. A value of runs compares as
+    its runs' text joined. Such a table is read cell by cell, never by the row rule. Its rows do
+    not split across pages; a cell whose last line is not where its end mark is (a row taller
+    than a page overflows it) or whose marks are on different pages is `:unmeasured`, as is a
+    value of runs in a table read by the row rule (only `paper-exact-table` renders runs).
+
+  Every comparison is on squashed text (`squash/1`): spacing is not compared, words and their
+  order are.
   """
 
   alias AshPaper.{Payload, Theme}
@@ -20,9 +37,12 @@ defmodule AshPaper.Verify do
   One document's labelled blocks, as read back from its bytes.
 
   Each block is under the id `"<kind>:<key>"` (`"field:vendor"`, `"clause:intro"`,
-  `"row:lines/0"`) and holds the page its start mark is on and its text: the runs inside the
-  body region from its start mark to its end mark (a table row: to the next mark), a line at a
-  time, lines joined by one space. `text` is nil when the block's end cannot be located.
+  `"row:lines/0"`, and for a `paper-exact-table`, `"cell:steps/0/action"`) and holds the page
+  its start mark is on and its text: the runs inside the body region from its start mark to its
+  end mark (a table row: to the next row or the table's end; a cell: within the cell's
+  horizontal extent, as `read_back/5` reads it), a line at a time, lines joined by one space.
+  `text` is nil when the block's end cannot be located, or a cell's last line is not at its end
+  mark.
   `order` lists the ids as the document reads. `furniture` is the text outside the body region
   (the page footer), read the same way. Compare two readings with `squash/1`, which is how
   `read_back/5` compares.
@@ -41,7 +61,7 @@ defmodule AshPaper.Verify do
           furniture: String.t()
         }
 
-  @kinds ["field", "clause", "row"]
+  @kinds ["field", "clause", "row", "cell"]
 
   @spec read_back(binary(), [map()], Payload.t(), [map()], Theme.t()) :: outcome()
   def read_back(bytes, marks, %Payload{} = payload, clauses, %Theme{} = theme) do
@@ -112,11 +132,26 @@ defmodule AshPaper.Verify do
     end)
   end
 
-  # A table row runs to the next mark; a field or clause to its own end mark.
+  # A table row runs to the next mark that is not a cell's; a cell is read within its own
+  # extent; a field or clause runs to its own end mark.
   defp block_text({%{"value" => %{"kind" => "row"}}, index} = start, body, indexed) do
-    case Enum.find(indexed, fn {_m, i} -> i == index + 1 end) do
+    case beyond_cells(indexed, index) do
       nil -> nil
       next -> collect(body, position(start), position(next), -1)
+    end
+  end
+
+  defp block_text(
+         {%{"value" => %{"kind" => "cell", "key" => key}}, _index} = start,
+         body,
+         indexed
+       ) do
+    with {_mark, stop_index} = stop <- find(indexed, "cell", key, "end"),
+         true <- page(start) == page(stop),
+         {_next, _i} = next <- beyond_cells(indexed, stop_index) do
+      cell(body, start, stop, right_edge(indexed, stop_index, key), next)
+    else
+      _no_end_or_split -> nil
     end
   end
 
@@ -126,6 +161,53 @@ defmodule AshPaper.Verify do
       stop -> collect(body, position(start), position(stop), 0.5)
     end
   end
+
+  # The first mark after `index` that is not a cell's: the next row's start, or the table's end.
+  defp beyond_cells(indexed, index),
+    do: Enum.find(indexed, fn {m, i} -> i > index and m["value"]["kind"] != "cell" end)
+
+  # A cell ends where the next cell of its row starts; the last cell of a row is open to the right.
+  defp right_edge(indexed, stop_index, key) do
+    case Enum.find(indexed, fn {_m, i} -> i == stop_index + 1 end) do
+      {%{"value" => %{"kind" => "cell", "edge" => "start", "key" => next}} = m, _i} ->
+        if row_of(next) == row_of(key), do: m["x"], else: :open
+
+      _other ->
+        :open
+    end
+  end
+
+  defp row_of(cell_key), do: cell_key |> String.split("/") |> Enum.drop(-1)
+
+  # A cell's runs: on its start mark's page, from its row's top down to the next row (or, when
+  # that is on a later page, the rest of the page), and inside its horizontal extent. Its last
+  # line must be the line its end mark is on; when it is not (the cell overflowed the body
+  # region), the cell's text is unknown.
+  defp cell(runs, {start, _i}, {stop, _s}, right, {next, _j}) do
+    {page, top, left, last_line} = {start["page"], start["y"], start["x"], stop["y"]}
+    bottom = if next["page"] == page, do: next["y"] - 1, else: :open
+
+    found =
+      runs
+      |> Enum.filter(fn run ->
+        run.page == page and run.top >= top - 3 and below?(run.top, bottom) and
+          run.x >= left - 1 and before?(run.x, right)
+      end)
+      |> Enum.sort_by(&{&1.top, &1.x})
+
+    case List.last(found) do
+      %{top: last} when abs(last - last_line) <= 0.5 -> lines(found)
+      _missing_end -> nil
+    end
+  end
+
+  defp below?(_top, :open), do: true
+  defp below?(top, bottom), do: top <= bottom
+
+  defp before?(_x, :open), do: true
+  defp before?(x, right), do: x < right - 1
+
+  defp page({mark, _index}), do: mark["page"]
 
   defp compare(texts, marks, payload, clauses) do
     indexed = Enum.with_index(marks)
@@ -176,12 +258,41 @@ defmodule AshPaper.Verify do
         m["value"]["kind"] == "row" and String.starts_with?(m["value"]["key"], name <> "/")
       end)
 
-    if found != length(rows) do
-      [{:unmeasured, :table, name}]
-    else
-      rows |> Enum.with_index() |> Enum.map(&row(&1, name, columns, texts))
+    cond do
+      found != length(rows) ->
+        [{:unmeasured, :table, name}]
+
+      exact?(name, marks) ->
+        for {values, i} <- Enum.with_index(rows), column <- columns do
+          exact_cell("#{name}/#{i}/#{column}", values[column], texts)
+        end
+
+      Enum.any?(rows, fn values -> Enum.any?(columns, &is_list(values[&1])) end) ->
+        [{:unmeasured, :table, name}]
+
+      true ->
+        rows |> Enum.with_index() |> Enum.map(&row(&1, name, columns, texts))
     end
   end
+
+  # A table rendered by paper-exact-table: it carries cell marks.
+  defp exact?(name, marks) do
+    Enum.any?(marks, fn {m, _i} ->
+      m["value"]["kind"] == "cell" and String.starts_with?(m["value"]["key"], name <> "/")
+    end)
+  end
+
+  defp exact_cell(key, value, texts) do
+    with {:ok, text} <- block("cell", key, texts) do
+      if text == squash(value_text(value)), do: :ok, else: {:mismatch, :cell, key}
+    end
+  end
+
+  defp value_text(runs) when is_list(runs), do: Enum.map_join(runs, &run_text/1)
+  defp value_text(text) when is_binary(text), do: text
+
+  defp run_text(%{"text" => text}), do: text
+  defp run_text(%{text: text}), do: text
 
   defp row({values, index}, name, columns, texts) do
     key = "#{name}/#{index}"

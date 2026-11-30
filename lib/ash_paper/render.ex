@@ -52,7 +52,7 @@ defmodule AshPaper.Render do
     with {:ok, limits} <- limits(opts) do
       layout = Layout.of(layout)
       fonts = Keyword.get(opts, :fonts, Fonts.dir())
-      pins = pins(fonts)
+      pins = Map.merge(pins(fonts), opt_in_pins(layout))
       document = Canonical.encode(Payload.document(payload, clauses))
       theme_json = Canonical.encode(Theme.tokens(theme))
 
@@ -98,7 +98,10 @@ defmodule AshPaper.Render do
     end
   end
 
-  @doc "What a render is only reproducible within."
+  @doc """
+  What a render is only reproducible within. A render under a layout that imports an opt-in
+  library file (`paper-exact.typ`) also pins that file, as `"paper_lib:<file>"`.
+  """
   @spec pins(String.t()) :: map()
   def pins(fonts \\ Fonts.dir()) do
     %{
@@ -108,6 +111,14 @@ defmodule AshPaper.Render do
       "paper_lib" =>
         Canonical.sha256(File.read!(Application.app_dir(:ash_paper, "priv/typst/paper.typ")))
     }
+  end
+
+  # Each opt-in library file the layout imports, pinned beside paper.typ.
+  defp opt_in_pins(layout) do
+    for file <- Layout.opt_in_files(layout), into: %{} do
+      source = File.read!(Application.app_dir(:ash_paper, Path.join("priv/typst", file)))
+      {"paper_lib:" <> file, Canonical.sha256(source)}
+    end
   end
 
   defp limits(opts) do

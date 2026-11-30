@@ -20,12 +20,23 @@ defmodule AshPaper.Schema.Dsl do
     schema: @field_schema
   }
 
+  # A table column may also hold runs: a list of plain or strong text, rendered by
+  # `paper-exact-table` (paper-exact.typ) and compared as the joined text.
+  @column %{
+    @field
+    | schema:
+        Keyword.put(@field_schema, :type,
+          type: {:one_of, [:text, :money, :date, :integer, :runs]},
+          required: true
+        )
+  }
+
   @table %Spark.Dsl.Entity{
     name: :table,
     target: AshPaper.Schema.Table,
     args: [:name],
     schema: [name: [type: :atom, required: true], path: [type: {:list, :atom}]],
-    entities: [columns: [@field]]
+    entities: [columns: [@column]]
   }
 
   @paper %Spark.Dsl.Section{
