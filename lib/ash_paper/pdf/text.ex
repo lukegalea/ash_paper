@@ -13,13 +13,16 @@ defmodule AshPaper.Pdf.Text do
   @unimplemented ~w(' " T* TD TL)
 
   @typedoc """
-  One shown string: its page, its baseline from the top of the page, its start, its text, and
-  its font's PostScript name without a subset tag (`"Carlito-Bold"`).
+  One shown string: its page, its baseline from the top of the page, its start, where its last
+  glyph's advance ends (`right`: from the font's `/W` widths and the string's own adjustments,
+  as a viewer places it), its text, and its font's PostScript name without a subset tag
+  (`"Carlito-Bold"`).
   """
   @type run :: %{
           page: pos_integer(),
           top: float(),
           x: float(),
+          right: float(),
           text: String.t(),
           font: String.t() | nil
         }
@@ -36,9 +39,11 @@ defmodule AshPaper.Pdf.Text do
   end
 
   @doc false
-  # Every page's runs and the images it draws, with the parsed document they reference.
+  # Every page's runs and the images it draws, with the parsed document they reference, and
+  # each page's height and width.
   @spec scan(binary()) ::
-          {:ok, %{doc: Reader.doc(), runs: [run()], images: [image()], heights: map()}}
+          {:ok,
+           %{doc: Reader.doc(), runs: [run()], images: [image()], heights: map(), widths: map()}}
           | {:error, term()}
   def scan(bytes) do
     with {:ok, doc} <- Reader.read(bytes),
@@ -52,7 +57,8 @@ defmodule AshPaper.Pdf.Text do
          doc: doc,
          runs: Enum.flat_map(drawn, &elem(&1, 0)),
          images: Enum.flat_map(drawn, &elem(&1, 1)),
-         heights: heights
+         heights: heights,
+         widths: Map.new(numbered, fn {page, n} -> {n, width(page)} end)
        }}
     end
   catch
@@ -130,6 +136,7 @@ defmodule AshPaper.Pdf.Text do
   end
 
   defp height(%{media_box: [_, _, _, top]}), do: top
+  defp width(%{media_box: [_, _, right, _]}), do: right
 
   defp stream!(doc, ref) do
     case Reader.stream_data(doc, ref) do
@@ -163,7 +170,16 @@ defmodule AshPaper.Pdf.Text do
     runs =
       state.runs
       |> Enum.reverse()
-      |> Enum.map(&%{page: number, x: &1.x, top: height - &1.y, text: &1.text, font: &1.font})
+      |> Enum.map(
+        &%{
+          page: number,
+          x: &1.x,
+          right: &1.right,
+          top: height - &1.y,
+          text: &1.text,
+          font: &1.font
+        }
+      )
 
     images =
       state.images
@@ -190,12 +206,69 @@ defmodule AshPaper.Pdf.Text do
   defp decoder(doc, name, ref) do
     case Reader.resolve(doc, ref) do
       %{"Subtype" => {:name, "Type0"}, "ToUnicode" => to_unicode} = font ->
-        %{cmap: doc |> stream!(to_unicode) |> cmap() |> nonempty(name), name: base_name(font)}
+        %{
+          cmap: doc |> stream!(to_unicode) |> cmap() |> nonempty(name),
+          name: base_name(font),
+          widths: widths(doc, font, name)
+        }
 
       _other ->
         throw({:unreadable, {:unsupported_font, name}})
     end
   end
+
+  # A composite font's glyph widths, in thousandths of the font size: `{default, %{cid => width}}`
+  # from its descendant's `/DW` (1000 when absent) and `/W`. Identity-H makes a code its CID.
+  defp widths(doc, %{"DescendantFonts" => descendants}, name) do
+    with [descendant | _] <- Reader.resolve(doc, descendants),
+         %{} = cid_font <- Reader.resolve(doc, descendant) do
+      default =
+        case Reader.resolve(doc, cid_font["DW"]) do
+          nil -> 1000
+          dw when is_number(dw) -> dw
+          _other -> throw({:unreadable, {:malformed_widths, name}})
+        end
+
+      {default, w_array(doc, Reader.resolve(doc, cid_font["W"]), name)}
+    else
+      _other -> throw({:unreadable, {:malformed_widths, name}})
+    end
+  end
+
+  defp widths(_doc, _font, name), do: throw({:unreadable, {:malformed_widths, name}})
+
+  @max_cids 65_536
+
+  defp w_array(_doc, nil, _name), do: %{}
+
+  defp w_array(doc, list, name) when is_list(list),
+    do: list |> Enum.map(&Reader.resolve(doc, &1)) |> w_entries(doc, %{}, name)
+
+  defp w_array(_doc, _other, name), do: throw({:unreadable, {:malformed_widths, name}})
+
+  # `c [w1 w2 ...]` gives widths from c on; `first last w` gives one width to a range.
+  defp w_entries([], _doc, acc, _name), do: acc
+
+  defp w_entries([first, list | rest], doc, acc, name) when is_integer(first) and is_list(list) do
+    each = Enum.map(list, &number!(Reader.resolve(doc, &1), name))
+
+    acc =
+      each |> Enum.with_index(first) |> Enum.reduce(acc, fn {w, cid}, a -> Map.put(a, cid, w) end)
+
+    w_entries(rest, doc, acc, name)
+  end
+
+  defp w_entries([first, last, w | rest], doc, acc, name)
+       when is_integer(first) and is_integer(last) and last >= first and
+              last - first < @max_cids and is_number(w) do
+    w_entries(rest, doc, Enum.reduce(first..last, acc, &Map.put(&2, &1, w)), name)
+  end
+
+  defp w_entries(_malformed, _doc, _acc, name),
+    do: throw({:unreadable, {:malformed_widths, name}})
+
+  defp number!(n, _name) when is_number(n), do: n
+  defp number!(_other, name), do: throw({:unreadable, {:malformed_widths, name}})
 
   defp base_name(%{"BaseFont" => {:name, base}}), do: String.replace(base, ~r/^[A-Z]{6}\+/, "")
   defp base_name(_font), do: nil
@@ -284,10 +357,13 @@ defmodule AshPaper.Pdf.Text do
     %{state | tm: moved, tlm: moved}
   end
 
-  defp exec("Tj", [{:string, bytes}], state, context), do: show(state, bytes, context)
+  defp exec("Tj", [{:string, bytes}], state, context), do: show(state, bytes, 0, context)
 
-  defp exec("TJ", [list], state, context) when is_list(list),
-    do: show(state, for({:string, part} <- list, into: "", do: part), context)
+  # A number between a TJ's strings moves the next glyph left by thousandths of the font size.
+  defp exec("TJ", [list], state, context) when is_list(list) do
+    shifts = for n <- list, is_number(n), reduce: 0, do: (sum -> sum + n)
+    show(state, for({:string, part} <- list, into: "", do: part), shifts, context)
+  end
 
   # An image fills the unit square under the current matrix; record its vertical extent.
   defp exec("Do", [{:name, name}], state, context) do
@@ -305,19 +381,26 @@ defmodule AshPaper.Pdf.Text do
 
   defp exec(_other, _args, state, _context), do: state
 
-  defp show(_state, bytes, _context) when rem(byte_size(bytes), 2) != 0,
+  defp show(_state, bytes, _shifts, _context) when rem(byte_size(bytes), 2) != 0,
     do: throw({:unreadable, :odd_length_string})
 
-  defp show(state, bytes, context) do
+  defp show(state, bytes, shifts, context) do
     font = Map.get(context.fonts, state.font) || throw({:unreadable, {:unknown_font, state.font}})
+    {default, widths} = font.widths
 
     text =
       for <<code::16 <- bytes>>, into: "" do
         Map.get(font.cmap, code) || throw({:unreadable, {:unmapped_code, code}})
       end
 
-    {_a, _b, _c, _d, x, y} = concat(state.tm, state.ctm)
-    %{state | runs: [%{x: x, y: y, text: text, font: font.name} | state.runs]}
+    glyphs =
+      for <<code::16 <- bytes>>, reduce: 0, do: (sum -> sum + Map.get(widths, code, default))
+
+    advance = (glyphs - shifts) / 1000 * state.size
+
+    {a, _b, _c, _d, x, y} = concat(state.tm, state.ctm)
+    run = %{x: x, right: x + advance * a, y: y, text: text, font: font.name}
+    %{state | runs: [run | state.runs]}
   end
 
   defp concat({a1, b1, c1, d1, e1, f1}, {a2, b2, c2, d2, e2, f2}) do

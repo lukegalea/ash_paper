@@ -5,7 +5,7 @@ defmodule AshPaper.FiguresTest do
 
   alias AshPaper.{Canonical, Compare, Layout, Payload, Raster, Render, Schema, Snapshot, Verify}
   alias AshPaper.Pdf.Reader
-  alias AshPaper.Test.{Figures, FiguresSchema, Letter, Manual, ManualSchema, Png}
+  alias AshPaper.Test.{Figures, FiguresSchema, FiguresTwice, Letter, Manual, ManualSchema, Png}
 
   @max 100_000
   @limits [max_pages: 40, timeout_ms: 30_000, isolate?: false, max_figure_pixels: @max]
@@ -218,6 +218,49 @@ defmodule AshPaper.FiguresTest do
                {:mismatch, :figure, "chapters/0/a"},
                {:mismatch, :figure, "chapters/0/b"}
              ]
+    end
+
+    test "for a figure printed a second time, under another section" do
+      {payload, pngs} = eight()
+
+      {:ok, rendered} =
+        Render.render(
+          FiguresTwice,
+          theme(),
+          payload,
+          [],
+          Keyword.put(@limits, :figures, bytes_of(pngs))
+        )
+
+      assert length(Enum.filter(rendered.marks, &(&1["value"]["key"] == "chapters/0/a"))) == 4
+      outcome = read_back(rendered, payload)
+      assert outcome.status == :failed
+      assert outcome.problems == [{:mismatch, :figure, "chapters/0/a"}]
+    end
+
+    test "for an image drawn outside every figure's marks" do
+      {payload, pngs} = eight()
+
+      {:ok, rendered} =
+        Render.render(
+          FiguresTwice,
+          theme(),
+          payload,
+          [],
+          Keyword.put(@limits, :figures, bytes_of(pngs))
+        )
+
+      # Without the second print's marks, its image is marked as no figure.
+      [_first_start, _first_end, second_start, second_end] =
+        Enum.filter(rendered.marks, &(&1["value"]["key"] == "chapters/0/a"))
+
+      marks = rendered.marks -- [second_start, second_end]
+
+      outcome =
+        Verify.read_back(rendered.bytes, marks, payload, [], theme(), max_figure_pixels: @max)
+
+      assert outcome.status == :failed
+      assert outcome.problems == [{:mismatch, :image, "8"}]
     end
   end
 

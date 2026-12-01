@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Read-back checks what the page shows, not only what the PDF holds.** A run of an exact cell that ends past
+  the cell's right edge (into the next column, or past the text area for the last column) fails as
+  `{:overflow, :cell, key}`; so does a section heading or field with a run past the text area
+  (`{:overflow, :heading | :field, key}`). An exact table whose rows are not printed down the page in payload
+  order, or whose cells are not printed left to right in column order, fails as `{:mismatch, :order, key}`. A
+  cell, heading, contents entry or figure printed twice fails; an image drawn outside every figure's marks in a
+  document with sections fails as `{:mismatch, :image, n}`. Fields, clauses and `paper-table` rows are read as
+  before, so no document that does not use the opt-in blocks changes verdict.
+- `AshPaper.Pdf.Text` runs carry `right`, where the run's last glyph ends (from the font's `/W` widths and the
+  `TJ` adjustments). A composite font whose widths do not parse is unreadable. Additive.
 - **Exact tables, opt-in.** `paper-exact-table(name)`, in the new kernel file `priv/typst/paper-exact.typ`,
   renders a table styled as `paper-table` whose every cell carries its own start and end mark, and whose rows
   never split across a page. Read-back compares each cell of such a table for equality with its payload value

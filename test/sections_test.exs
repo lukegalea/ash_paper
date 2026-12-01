@@ -345,6 +345,30 @@ defmodule AshPaper.SectionsTest do
                read_back(rendered, payload)
     end
 
+    test "a field whose word runs past the text area", %{payload: payload} do
+      [first, second] = chapters(2)
+      long = %{second | goal: "Open " <> String.duplicate("x", 140)}
+      printed = manual([first, long])
+      {:ok, rendered} = render(printed)
+
+      assert %{status: :failed, problems: [{:overflow, :field, "chapters/1/goal"}]} =
+               read_back(rendered, printed)
+
+      assert read_back(rendered, payload).problems == [
+               {:mismatch, :field, "chapters/1/goal"},
+               {:overflow, :field, "chapters/1/goal"}
+             ]
+    end
+
+    test "a heading whose word runs past the text area" do
+      [first, second] = chapters(2)
+      printed = manual([first, %{second | title: "Open " <> String.duplicate("x", 140)}])
+      {:ok, rendered} = render(printed)
+
+      assert %{status: :failed, problems: problems} = read_back(rendered, printed)
+      assert {:overflow, :heading, "chapters/1"} in problems
+    end
+
     test "an exact cell, to the word", %{payload: payload} do
       [first, second] = chapters(2)
       [step | steps] = second.steps

@@ -5,7 +5,17 @@ defmodule AshPaper.ExactTableTest do
 
   alias AshPaper.{Layout, Payload, Render, Verify}
   alias AshPaper.Pdf.Text
-  alias AshPaper.Test.{ExactLetter, Letter, NoticeSchema, StepsSchema, SummarySchema, VisitSchema}
+
+  alias AshPaper.Test.{
+    ExactColumnsReversed,
+    ExactLetter,
+    ExactRowsReversed,
+    Letter,
+    NoticeSchema,
+    StepsSchema,
+    SummarySchema,
+    VisitSchema
+  }
 
   @limits [max_pages: 20, timeout_ms: 30_000, isolate?: false]
 
@@ -54,6 +64,17 @@ defmodule AshPaper.ExactTableTest do
               )
 
       assert stop["y"] - start["y"] > 30
+    end
+
+    test "with each run's right edge where the next run on its line starts" do
+      payload = steps(@rows)
+      {:ok, rendered} = exact(payload)
+      {:ok, runs, _heights} = Text.runs(rendered.bytes)
+      [open, users | _] = Enum.drop_while(runs, &(&1.text != "Open "))
+
+      assert {open.font, users.font, users.text} == {"Carlito", "Carlito-Bold", "Users"}
+      assert open.right > open.x
+      assert_in_delta open.right, users.x, 0.01
     end
 
     test "when two neighbouring cells wrap" do
@@ -174,6 +195,48 @@ defmodule AshPaper.ExactTableTest do
                {:mismatch, :cell, "steps/1/action"},
                {:mismatch, :cell, "steps/1/result"}
              ]
+    end
+  end
+
+  describe "exact cells fail where the page does not show them as the payload holds them" do
+    # A word no line can break: hyphenation is off, so it runs on past its column.
+    @long String.duplicate("x", 140)
+
+    test "for rows printed in another order, naming each row out of place" do
+      payload = steps(@rows)
+      {:ok, rendered} = Render.render(ExactRowsReversed, theme(), payload, [], @limits)
+
+      assert %{status: :failed, problems: problems} = read_back(rendered, payload)
+      assert problems == [{:mismatch, :order, "steps/1"}, {:mismatch, :order, "steps/2"}]
+    end
+
+    test "for columns printed in another order, naming each cell out of place" do
+      payload = steps(@rows)
+      {:ok, rendered} = Render.render(ExactColumnsReversed, theme(), payload, [], @limits)
+
+      assert %{status: :failed, problems: problems} = read_back(rendered, payload)
+
+      assert problems == [
+               {:mismatch, :order, "steps/0/result"},
+               {:mismatch, :order, "steps/1/result"},
+               {:mismatch, :order, "steps/2/result"}
+             ]
+    end
+
+    test "for a word that runs past its column into the next" do
+      payload = steps([%{action: ["Open " <> @long], result: "Listed."} | tl(@rows)])
+      {:ok, rendered} = exact(payload)
+
+      assert %{status: :failed, problems: [{:overflow, :cell, "steps/0/action"}]} =
+               read_back(rendered, payload)
+    end
+
+    test "for a word in the last column that runs past the text area" do
+      payload = steps([%{action: ["Open"], result: "Listed " <> @long} | tl(@rows)])
+      {:ok, rendered} = exact(payload)
+
+      assert %{status: :failed, problems: [{:overflow, :cell, "steps/0/result"}]} =
+               read_back(rendered, payload)
     end
   end
 

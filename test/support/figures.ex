@@ -18,3 +18,8 @@ defmodule AshPaper.Test.FiguresSchema do
     end
   end
 end
+
+defmodule AshPaper.Test.FiguresTwice do
+  @moduledoc false
+  use AshPaper.Layout, key: :figures, version: 2, path: Path.expand("figures_twice.typ", __DIR__)
+end

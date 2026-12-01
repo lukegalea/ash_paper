@@ -19,6 +19,11 @@ defmodule AshPaper.Verify do
     not split across pages; a cell whose last line is not where its end mark is (a row taller
     than a page overflows it) or whose marks are on different pages is `:unmeasured`, as is a
     value of runs in a table read by the row rule (only `paper-exact-table` renders runs).
+    The page must show the cell as the payload holds it: a run that ends past the cell's right
+    edge (the next cell's start, or for the last column the text area's edge) runs into its
+    neighbour or off the paper (`{:overflow, :cell, key}`), each row must be printed below the
+    row before it and each cell right of the cell before it (`{:mismatch, :order, key}`, naming
+    the row or cell out of place), and a cell printed twice fails (`{:mismatch, :cell, key}`).
 
   A payload with sections (`paper-sections.typ`) is also read section by section, each
   section's blocks keyed under its own key (`"field:chapters/0/summary"`,
@@ -28,7 +33,10 @@ defmodule AshPaper.Verify do
     and its blocks are not read;
   - a **heading** block's text equals the section's heading; a heading whose marks are on two
     pages is `:unmeasured`, since the page it is on is then not known;
-  - the section's **fields** and **tables** are read by the rules above;
+  - the section's **fields** and **tables** are read by the rules above; a heading or field with
+    a run that ends past the text area's edge (a word no line can break) fails
+    (`{:overflow, :heading | :field, key}`), and so does a heading, field or contents entry
+    printed twice;
   - when the document prints a contents list (`paper-outline()`), each printed section's
     **contents** entry reads exactly its heading, then the number of the page its heading's
     mark is on. The entry's text is what lies left of its `"page"` mark, and the number what
@@ -40,12 +48,18 @@ defmodule AshPaper.Verify do
 
   A section's **figures** (`paper-figures.typ`) are compared by their pixels, never their file
   bytes, since Typst re-encodes a PNG when it writes the PDF. Each declared figure
-  (`"figure:chapters/0/screen"`) must have its marks (a figure the document does not print fails),
-  exactly one image must be drawn between them (none, or an extra one, fails), and that image's
+  (`"figure:chapters/0/screen"`) must have its marks, once (a figure the document does not print,
+  or prints twice, fails), exactly one image must be drawn between them (none, or an extra one,
+  fails), and that image's
   decoded pixels, its samples and soft mask as RGBA, must hash to the figure's `raster`
   (`AshPaper.Raster.hash/1`), or it fails. An image the reader cannot decode, or one past the
   `max_figure_pixels:` bound, is `:unmeasured`; a payload with figures read back without that
-  bound is `:unmeasured` too (`{:unmeasured, :max_figure_pixels, :not_given}`).
+  bound is `:unmeasured` too (`{:unmeasured, :max_figure_pixels, :not_given}`). Every image a
+  document with sections draws must lie between some figure's marks; one that does not fails as
+  `{:mismatch, :image, n}`, `n` its place among the images drawn.
+
+  What a document without these opt-in blocks prints is read as it always was: its fields,
+  clauses and `paper-table` rows are not checked for overflow, order or repeats.
 
   Every comparison is on squashed text (`squash/1`): spacing is not compared, words and their
   order are.
@@ -101,9 +115,18 @@ defmodule AshPaper.Verify do
     case Text.scan(bytes) do
       {:ok, scanned} ->
         {body, _furniture} = split_body(scanned.runs, scanned.heights, theme)
-        texts = for b <- located(body, marks), into: %{}, do: {{b.kind, b.key}, b.text}
-        drawn = Map.put(scanned, :max_pixels, Keyword.get(opts, :max_figure_pixels))
-        compare(texts, marks, payload, clauses, bytes, drawn)
+        found = located(body, marks, text_right(scanned.widths, theme))
+
+        read = %{
+          texts: Map.new(found, &{{&1.kind, &1.key}, &1.text}),
+          over: for(b <- found, b.over?, into: MapSet.new(), do: {b.kind, b.key}),
+          starts: marks |> Enum.filter(&(&1["value"]["edge"] == "start")) |> starts(),
+          marks: Enum.with_index(marks),
+          bytes: bytes,
+          drawn: Map.put(scanned, :max_pixels, Keyword.get(opts, :max_figure_pixels))
+        }
+
+        compare(read, payload, clauses)
 
       {:error, reason} ->
         %{status: :unmeasured, problems: [{:unreadable, reason}], checked: 0}
@@ -114,14 +137,18 @@ defmodule AshPaper.Verify do
   The text of each labelled block of `bytes`, located by `marks` inside `theme`'s body
   region: exactly what `read_back/5` compares against the payload, kept as text so that two
   renders can be compared block by block. A block whose key repeats is read at its first
-  start mark, as `read_back/5` reads it. `{:error, reason}` when the bytes cannot be read.
+  start mark (`read_back/5` fails a repeated cell, heading, contents entry or figure). `{:error, reason}` when the bytes cannot be read.
   """
   @spec blocks(binary(), [map()], Theme.t()) :: {:ok, blocks()} | {:error, term()}
   def blocks(bytes, marks, %Theme{} = theme) do
-    case Text.runs(bytes) do
-      {:ok, runs, heights} ->
+    case Text.scan(bytes) do
+      {:ok, %{runs: runs, heights: heights, widths: widths}} ->
         {body, furniture} = split_body(runs, heights, theme)
-        found = Enum.map(located(body, marks), &{"#{&1.kind}:#{&1.key}", &1})
+
+        found =
+          body
+          |> located(marks, text_right(widths, theme))
+          |> Enum.map(&{"#{&1.kind}:#{&1.key}", Map.take(&1, [:kind, :key, :page, :text])})
 
         {:ok,
          %{
@@ -140,6 +167,12 @@ defmodule AshPaper.Verify do
   @spec squash(String.t()) :: String.t()
   def squash(text), do: String.replace(text, ~r/[\s\x{A0}]+/u, "")
 
+  # Where each page's text area ends on the right: no line of the body is set past it.
+  defp text_right(widths, theme),
+    do: Map.new(widths, fn {page, w} -> {page, w - theme.margin_x} end)
+
+  defp starts(marks), do: Enum.frequencies_by(marks, &{&1["value"]["kind"], &1["value"]["key"]})
+
   defp split_body(runs, heights, theme) do
     Enum.split_with(
       runs,
@@ -147,8 +180,10 @@ defmodule AshPaper.Verify do
     )
   end
 
-  # Every block that has a start mark, at its first start mark, in document order.
-  defp located(body, marks) do
+  # Every block that has a start mark, at its first start mark, in document order. `over?`: a run
+  # of it ends past where it may be set (its cell's right edge, or the text area's), so the page
+  # does not show it whole.
+  defp located(body, marks, right) do
     indexed = Enum.with_index(marks)
 
     indexed
@@ -157,33 +192,42 @@ defmodule AshPaper.Verify do
     end)
     |> Enum.uniq_by(fn {m, _i} -> {m["value"]["kind"], m["value"]["key"]} end)
     |> Enum.map(fn {m, _i} = start ->
+      {text, over?} =
+        case block_text(start, body, indexed, right) do
+          nil -> {nil, false}
+          {_text, _over?} = read -> read
+        end
+
       %{
         kind: m["value"]["kind"],
         key: m["value"]["key"],
         page: m["page"],
-        text: block_text(start, body, indexed)
+        text: text,
+        over?: over?
       }
     end)
   end
 
   # A table row runs to the next mark that is not a cell's; a cell is read within its own
   # extent; a field or clause runs to its own end mark.
-  defp block_text({%{"value" => %{"kind" => "row"}}, index} = start, body, indexed) do
+  defp block_text({%{"value" => %{"kind" => "row"}}, index} = start, body, indexed, _right) do
     case beyond_cells(indexed, index) do
       nil -> nil
-      next -> collect(body, position(start), position(next), -1)
+      next -> {collect(body, position(start), position(next), -1), false}
     end
   end
 
   defp block_text(
          {%{"value" => %{"kind" => "cell", "key" => key}}, _index} = start,
          body,
-         indexed
+         indexed,
+         right
        ) do
     with {_mark, stop_index} = stop <- find(indexed, "cell", key, "end"),
          true <- page(start) == page(stop),
          {_next, _i} = next <- beyond_cells(indexed, stop_index) do
-      cell(body, start, stop, right_edge(indexed, stop_index, key), next)
+      edge = right_edge(indexed, stop_index, key)
+      cell(body, start, stop, if(edge == :open, do: right[page(start)], else: edge), next)
     else
       _no_end_or_split -> nil
     end
@@ -192,11 +236,13 @@ defmodule AshPaper.Verify do
   defp block_text(
          {%{"value" => %{"kind" => "heading", "key" => key}}, _index} = start,
          body,
-         indexed
+         indexed,
+         right
        ) do
     case find(indexed, "heading", key, "end") do
       {_mark, _i} = stop ->
-        if page(start) == page(stop), do: collect(body, position(start), position(stop), 0.5)
+        if page(start) == page(stop),
+          do: read(between(body, position(start), position(stop), 0.5), right)
 
       nil ->
         nil
@@ -207,7 +253,8 @@ defmodule AshPaper.Verify do
   defp block_text(
          {%{"value" => %{"kind" => "contents", "key" => key}}, _index} = start,
          body,
-         indexed
+         indexed,
+         _right
        ) do
     with {_mark, _i} = stop <- find(indexed, "contents", key, "end"),
          {number, _j} <- find(indexed, "contents", key, "page"),
@@ -217,24 +264,35 @@ defmodule AshPaper.Verify do
         |> between(position(start), position(stop), 0.5)
         |> Enum.split_with(&(&1.x < number["x"] - 1))
 
-      String.trim(lines(text) <> " " <> lines(page))
+      {String.trim(lines(text) <> " " <> lines(page)), false}
     else
       _no_end_or_page -> nil
     end
   end
 
-  defp block_text({%{"value" => %{"kind" => kind, "key" => key}}, _index} = start, body, indexed) do
+  defp block_text(
+         {%{"value" => %{"kind" => kind, "key" => key}}, _index} = start,
+         body,
+         indexed,
+         right
+       ) do
     case find(indexed, kind, key, "end") do
       nil -> nil
-      stop -> collect(body, position(start), position(stop), 0.5)
+      stop -> read(between(body, position(start), position(stop), 0.5), right)
     end
   end
+
+  # A block's text, and whether a run of it ends past its page's text area.
+  defp read(runs, right), do: {lines(runs), Enum.any?(runs, &past?(&1, right[&1.page]))}
+
+  defp past?(run, edge), do: run.right > edge + 0.5
 
   # The first mark after `index` that is not a cell's: the next row's start, or the table's end.
   defp beyond_cells(indexed, index),
     do: Enum.find(indexed, fn {m, i} -> i > index and m["value"]["kind"] != "cell" end)
 
-  # A cell ends where the next cell of its row starts; the last cell of a row is open to the right.
+  # A cell ends where the next cell of its row starts; the last cell of a row ends at the text
+  # area's edge.
   defp right_edge(indexed, stop_index, key) do
     case Enum.find(indexed, fn {_m, i} -> i == stop_index + 1 end) do
       {%{"value" => %{"kind" => "cell", "edge" => "start", "key" => next}} = m, _i} ->
@@ -248,9 +306,10 @@ defmodule AshPaper.Verify do
   defp row_of(cell_key), do: cell_key |> String.split("/") |> Enum.drop(-1)
 
   # A cell's runs: on its start mark's page, from its row's top down to the next row (or, when
-  # that is on a later page, the rest of the page), and inside its horizontal extent. Its last
-  # line must be the line its end mark is on; when it is not (the cell overflowed the body
-  # region), the cell's text is unknown.
+  # that is on a later page, the rest of the page), and starting inside its horizontal extent.
+  # Its last line must be the line its end mark is on; when it is not (the cell overflowed the
+  # body region), the cell's text is unknown. A run that ends past the cell's right edge runs
+  # into the next cell or off the text area: the page does not show it whole.
   defp cell(runs, {start, _i}, {stop, _s}, right, {next, _j}) do
     {page, top, left, last_line} = {start["page"], start["y"], start["x"], stop["y"]}
     bottom = if next["page"] == page, do: next["y"] - 1, else: :open
@@ -259,47 +318,45 @@ defmodule AshPaper.Verify do
       runs
       |> Enum.filter(fn run ->
         run.page == page and run.top >= top - 3 and below?(run.top, bottom) and
-          run.x >= left - 1 and before?(run.x, right)
+          run.x >= left - 1 and run.x < right - 1
       end)
       |> Enum.sort_by(&{&1.top, &1.x})
 
     case List.last(found) do
-      %{top: last} when abs(last - last_line) <= 0.5 -> lines(found)
-      _missing_end -> nil
+      %{top: last} when abs(last - last_line) <= 0.5 ->
+        {lines(found), Enum.any?(found, &past?(&1, right))}
+
+      _missing_end ->
+        nil
     end
   end
 
   defp below?(_top, :open), do: true
   defp below?(top, bottom), do: top <= bottom
 
-  defp before?(_x, :open), do: true
-  defp before?(x, right), do: x < right - 1
-
   defp page({mark, _index}), do: mark["page"]
 
-  defp compare(texts, marks, payload, clauses, bytes, drawn) do
-    indexed = Enum.with_index(marks)
-
+  defp compare(read, payload, clauses) do
     results =
-      Enum.map(payload.field_order, &field("", &1, payload, texts)) ++
-        Enum.map(clauses, &clause(&1, texts)) ++
-        Enum.flat_map(payload.table_order, &table("", &1, payload, texts, indexed)) ++
-        sections(payload.sections, texts, indexed, bytes, drawn)
+      Enum.map(payload.field_order, &field("", &1, payload, read.texts)) ++
+        Enum.map(clauses, &clause(&1, read.texts)) ++
+        Enum.flat_map(payload.table_order, &table("", &1, payload, read)) ++
+        sections(payload.sections, read)
 
     summarise(results)
   end
 
-  defp sections(nil, _texts, _marks, _bytes, _drawn), do: []
+  defp sections(nil, _read), do: []
 
-  defp sections(sections, texts, marks, bytes, drawn) do
-    contents? = Enum.any?(marks, fn {m, _i} -> m["value"]["kind"] == "contents" end)
+  defp sections(sections, read) do
+    contents? = Enum.any?(read.marks, fn {m, _i} -> m["value"]["kind"] == "contents" end)
 
-    Enum.flat_map(sections, &section(&1, texts, marks, contents?)) ++
-      bookmarks(sections, bytes) ++ figures(sections, marks, drawn)
+    Enum.flat_map(sections, &section(&1, read, contents?)) ++
+      bookmarks(sections, read.bytes) ++ figures(sections, read) ++ undeclared_images(read)
   end
 
   # Every declared figure, whether or not its section printed.
-  defp figures(sections, marks, drawn) do
+  defp figures(sections, read) do
     case for(
            s <- sections,
            f <- s["figures"] || [],
@@ -308,30 +365,52 @@ defmodule AshPaper.Verify do
       [] ->
         []
 
-      _declared when not is_integer(drawn.max_pixels) ->
+      _declared when not is_integer(read.drawn.max_pixels) ->
         [{:unmeasured, :max_figure_pixels, :not_given}]
 
       declared ->
-        Enum.map(declared, &figure(&1, marks, drawn))
+        Enum.map(declared, &figure(&1, read))
     end
   end
 
-  # Its marks, exactly one image drawn between them, and that image's pixels.
-  defp figure({key, raster}, marks, drawn) do
-    case {find(marks, "figure", key, "start"), find(marks, "figure", key, "end")} do
+  # Printed once, its marks, exactly one image drawn between them, and that image's pixels.
+  defp figure({key, raster}, read) do
+    printed = Map.get(read.starts, {"figure", key}, 0)
+
+    case {find(read.marks, "figure", key, "start"), find(read.marks, "figure", key, "end")} do
       {nil, _stop} ->
+        {:mismatch, :figure, key}
+
+      {_start, _stop} when printed > 1 ->
         {:mismatch, :figure, key}
 
       {_start, nil} ->
         {:unmeasured, "figure", key}
 
       {start, stop} ->
-        case Enum.filter(drawn.images, &inside?(&1, position(start), position(stop))) do
-          [image] -> pixels(key, raster, image, drawn)
+        case Enum.filter(read.drawn.images, &inside?(&1, position(start), position(stop))) do
+          [image] -> pixels(key, raster, image, read.drawn)
           _none_or_more -> {:mismatch, :figure, key}
         end
     end
   end
+
+  # Every image a document with sections draws is a figure's: one drawn outside every figure's
+  # marks fails, named by its place among the images drawn.
+  defp undeclared_images(read) do
+    spans =
+      for {%{"value" => %{"kind" => "figure", "edge" => "start", "key" => key}}, i} = start <-
+            read.marks,
+          {_mark, _j} = stop <- [Enum.find(read.marks, &end_after?(&1, key, i))],
+          do: {position(start), position(stop)}
+
+    for {image, n} <- Enum.with_index(read.drawn.images),
+        not Enum.any?(spans, fn {first, last} -> inside?(image, first, last) end),
+        do: {:mismatch, :image, Integer.to_string(n)}
+  end
+
+  defp end_after?({m, j}, key, i),
+    do: j > i and m["value"] == %{"kind" => "figure", "key" => key, "edge" => "end"}
 
   defp pixels(key, raster, image, drawn) do
     case Image.raster_hash(drawn.doc, image.ref, drawn.max_pixels) do
@@ -351,8 +430,8 @@ defmodule AshPaper.Verify do
     after_start and before_end
   end
 
-  defp section(%{"key" => key, "heading" => heading} = s, texts, marks, contents?) do
-    case find(marks, "heading", key, "start") do
+  defp section(%{"key" => key, "heading" => heading} = s, read, contents?) do
+    case find(read.marks, "heading", key, "start") do
       nil ->
         [{:mismatch, :section, key}]
 
@@ -367,11 +446,32 @@ defmodule AshPaper.Verify do
 
         prefix = key <> "/"
 
-        [heading(key, heading, texts)] ++
-          Enum.map(view.field_order, &field(prefix, &1, view, texts)) ++
-          Enum.flat_map(view.table_order, &table(prefix, &1, view, texts, marks)) ++
-          if(contents?, do: [contents(key, heading, mark["page"], texts)], else: [])
+        [heading(key, heading, read.texts) | shown("heading", key, read)] ++
+          Enum.flat_map(
+            view.field_order,
+            &[field(prefix, &1, view, read.texts) | shown("field", prefix <> &1, read)]
+          ) ++
+          Enum.flat_map(view.table_order, &table(prefix, &1, view, read)) ++
+          if(contents?,
+            do: [contents(key, heading, mark["page"], read.texts) | once("contents", key, read)],
+            else: []
+          )
     end
+  end
+
+  # A block the page shows whole, printed once.
+  defp shown(kind, key, read), do: overflow(kind, key, read) ++ once(kind, key, read)
+
+  defp overflow(kind, key, read) do
+    if MapSet.member?(read.over, {kind, key}),
+      do: [{:overflow, String.to_existing_atom(kind), key}],
+      else: []
+  end
+
+  defp once(kind, key, read) do
+    if Map.get(read.starts, {kind, key}, 0) > 1,
+      do: [{:mismatch, String.to_existing_atom(kind), key}],
+      else: []
   end
 
   defp heading(key, expected, texts) do
@@ -446,13 +546,13 @@ defmodule AshPaper.Verify do
   end
 
   # A table's blocks are keyed by its name, under its section's key when it is in one.
-  defp table(prefix, name, payload, texts, marks) do
+  defp table(prefix, name, payload, read) do
     rows = payload.tables[name]
     columns = payload.columns[name]
     keyed = prefix <> name
 
     found =
-      Enum.count(marks, fn {m, _i} ->
+      Enum.count(read.marks, fn {m, _i} ->
         m["value"]["kind"] == "row" and String.starts_with?(m["value"]["key"], keyed <> "/")
       end)
 
@@ -460,18 +560,66 @@ defmodule AshPaper.Verify do
       found != length(rows) ->
         [{:unmeasured, :table, keyed}]
 
-      exact?(keyed, marks) ->
-        for {values, i} <- Enum.with_index(rows), column <- columns do
-          exact_cell("#{keyed}/#{i}/#{column}", values[column], texts)
-        end
+      exact?(keyed, read.marks) ->
+        cells =
+          for {values, i} <- Enum.with_index(rows), column <- columns do
+            key = "#{keyed}/#{i}/#{column}"
+            [exact_cell(key, values[column], read.texts) | shown("cell", key, read)]
+          end
+
+        List.flatten(cells) ++ order(keyed, length(rows), columns, read.marks)
 
       Enum.any?(rows, fn values -> Enum.any?(columns, &is_list(values[&1])) end) ->
         [{:unmeasured, :table, keyed}]
 
       true ->
-        rows |> Enum.with_index() |> Enum.map(&row(&1, keyed, columns, texts))
+        rows |> Enum.with_index() |> Enum.map(&row(&1, keyed, columns, read.texts))
     end
   end
+
+  # An exact table prints its rows down the page, and each row's cells left to right, in the
+  # payload's order. A row (or cell) placed before the one it follows is out of order.
+  defp order(keyed, count, columns, marks) do
+    rows =
+      for i <- 1..(count - 1)//1,
+          not later?(
+            start_at(marks, "row", "#{keyed}/#{i - 1}"),
+            start_at(marks, "row", "#{keyed}/#{i}"),
+            :y
+          ),
+          do: {:mismatch, :order, "#{keyed}/#{i}"}
+
+    cells =
+      for i <- 0..(count - 1)//1,
+          [previous, column] <- Enum.chunk_every(columns, 2, 1, :discard),
+          not later?(
+            start_at(marks, "cell", "#{keyed}/#{i}/#{previous}"),
+            start_at(marks, "cell", "#{keyed}/#{i}/#{column}"),
+            :x
+          ),
+          do: {:mismatch, :order, "#{keyed}/#{i}/#{column}"}
+
+    rows ++ cells
+  end
+
+  defp start_at(marks, kind, key) do
+    case find(marks, kind, key, "start") do
+      {mark, _i} -> mark
+      nil -> nil
+    end
+  end
+
+  # A missing mark is reported by the cell it belongs to, not as order.
+  defp later?(nil, _mark, _axis), do: true
+  defp later?(_mark, nil, _axis), do: true
+
+  defp later?(before, mark, :y),
+    do:
+      mark["page"] > before["page"] or
+        (mark["page"] == before["page"] and mark["y"] > before["y"] + 0.5)
+
+  defp later?(before, mark, :x),
+    do: mark["page"] == before["page"] and mark["x"] > before["x"] + 0.5
 
   # A table rendered by paper-exact-table: it carries cell marks.
   defp exact?(name, marks) do
