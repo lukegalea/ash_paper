@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Require ash 3.39.1 and yaml_elixir 2.13.0, which fix EEF-CVE-2026-126333, EEF-CVE-2026-135701, EEF-CVE-2026-137159, EEF-CVE-2026-140867 and EEF-CVE-2026-140436.
 - **Read-back checks what the page shows, not only what the PDF holds.** A run of an exact cell that ends past
   the cell's right edge (into the next column, or past the text area for the last column) fails as
   `{:overflow, :cell, key}`; so does a section heading or field with a run past the text area

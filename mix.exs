@@ -19,7 +19,7 @@ defmodule AshPaper.MixProject do
 
   defp deps do
     [
-      {:ash, "~> 3.37"},
+      {:ash, "~> 3.39"},
       {:spark, "~> 2.7"},
       {:ash_typst, "== 0.6.1"},
       {:ash_open_lineage,
