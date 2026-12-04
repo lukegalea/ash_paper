@@ -217,6 +217,24 @@ defmodule AshPaper.RenderTest do
       assert {:error, :timeout} = render(payload(), theme(), [], timeout_ms: 1, isolate?: true)
     end
 
+    test "a crash inside the render, and the caller lives on" do
+      # Markup that is not UTF-8: the engine raises `badarg` inside the render (in the peer when
+      # isolated, re-raised there by `:peer.call/5`), which is not an `Isolated.Error`. Linked,
+      # it took this test process down.
+      layout = %Layout{key: :x, version: 1, source: <<0xFF, 0xFE>>, hash: "x"}
+
+      for isolate? <- [false, true] do
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, {:engine_crashed, {:badarg, _stack}}} =
+                   Render.render(layout, theme(), payload(), [],
+                     max_pages: 5,
+                     timeout_ms: 30_000,
+                     isolate?: isolate?
+                   )
+        end)
+      end
+    end
+
     test "a layout that asks for a value the payload lacks" do
       source =
         "#import \"paper.typ\": *\n#show: paper-setup\n#paper-field(\"nope\")\n#paper-finish()\n"

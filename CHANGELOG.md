@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A crash inside a render returns `{:error, {:engine_crashed, reason}}` instead of exiting the caller. The render
+  runs unlinked, under the `AshPaper.RenderSupervisor` task supervisor the application now starts, and is still
+  killed on timeout or when the caller exits first.
 - **Read-back checks what the page shows, not only what the PDF holds.** A run of an exact cell that ends past
   the cell's right edge (into the next column, or past the text area for the last column) fails as
   `{:overflow, :cell, key}`; so does a section heading or field with a run past the text area
