@@ -214,15 +214,38 @@ defmodule AshPaper.Render do
     end
   end
 
+  # The render runs unlinked, so a crash inside it is `{:engine_crashed, reason}` and the
+  # caller lives on. Linked, any exception other than `Isolated.Error` (or a NIF error with
+  # `isolate?: false`) killed the caller before `Task.yield/2` returned.
   defp bounded(job, context, opts) do
     isolate? = Keyword.get(opts, :isolate?, true)
-    task = Task.async(fn -> run(job, context, isolate?) end)
+
+    task =
+      Task.Supervisor.async_nolink(AshPaper.RenderSupervisor, fn ->
+        run(job, context, isolate?)
+      end)
+
+    watch(self(), task.pid)
 
     case Task.yield(task, job.limits.timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, result} -> result
       {:exit, reason} -> {:error, {:engine_crashed, reason}}
       nil -> {:error, :timeout}
     end
+  end
+
+  # Unlinked, the render would outlive a caller that dies first. This kills it then, as the
+  # link did.
+  defp watch(caller, task) do
+    spawn(fn ->
+      caller_ref = Process.monitor(caller)
+      task_ref = Process.monitor(task)
+
+      receive do
+        {:DOWN, ^caller_ref, :process, _pid, _reason} -> Process.exit(task, :kill)
+        {:DOWN, ^task_ref, :process, _pid, _reason} -> :ok
+      end
+    end)
   end
 
   defp run(job, context, true) do
