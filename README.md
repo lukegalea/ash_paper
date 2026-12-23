@@ -1,13 +1,63 @@
 # AshPaper
 
-Deterministic PDF documents from Ash data. Early: the API may change.
+<!-- package-card:overview:start -->
+
+PDF documents from Ash data: declare what a document may state, render it to the same bytes each time, and read the PDF back against the data.
+
+- **Status:** early. 0.1.0-dev, git only. The API may change.
+- **On the [spectrum](https://github.com/lukegalea/ash_enterprise/blob/main/docs/manifesto/08-models-observe-declarations-decide.md#the-spectrum):** a rule, a decision table or a constraint. What a document may state is declared and locked, and read-back never counts an unmeasured block as passed. No model takes part.
+- **Where it fits:** [the domain map](https://github.com/lukegalea/ash_enterprise/blob/main/docs/DOMAIN-MAP.md).
+
+<!-- package-card:overview:end -->
+
+## The idea in thirty seconds
+
+A schema names what a document may state:
 
 ```elixir
-AshPaper.Render.render(layout, theme, payload, clauses, limits: [...], engine: ..., fonts: dir)
-#=> {:ok, %AshPaper.Render.Rendered{bytes: pdf, ...}}
+defmodule MyApp.Paper.Notice do
+  use AshPaper.Schema
+
+  paper do
+    key :notice
+    version 1
+    field :vendor, :text, label: [en: "Vendor", fr: "Fournisseur"]
+    field :renews_on, :date, label: [en: "Renews on", fr: "Renouvellement le"]
+    field :fee, :money, label: [en: "Fee", fr: "Frais"]
+  end
+end
 ```
 
-The stored bytes are the record. A render is pure given its pins, so the same inputs give the same bytes.
+A layout is Typst source your application owns:
+
+```typst
+#import "paper.typ": *
+#show: paper-setup
+#paper-title()
+#paper-fields()
+#paper-finish()
+```
+
+```elixir
+defmodule MyApp.Paper.Letter do
+  use AshPaper.Layout, key: :letter, version: 1, path: Path.expand("letter.typ", __DIR__)
+end
+```
+
+Build the payload from your data, render it, and keep the bytes. `theme` is an `AshPaper.Theme` of typed tokens:
+
+```elixir
+source = %{vendor: "Northwind Elevators", renews_on: ~D[2027-03-01], fee: Money.new!(:CAD, "4575.50")}
+
+{:ok, payload} =
+  AshPaper.Payload.build(MyApp.Paper.Notice, source, title: "Renewal notice", locale: :en)
+
+{:ok, %AshPaper.Render.Rendered{bytes: pdf}} =
+  AshPaper.Render.render(MyApp.Paper.Letter, theme, payload, [], max_pages: 20, timeout_ms: 30_000)
+```
+
+The stored bytes are the record. A render is pure given its pins, so the same inputs give the same bytes. After
+rendering, `AshPaper.Verify` reads the PDF back and marks each labelled block `:passed`, `:failed` or `:unmeasured`.
 
 ## The axes
 
@@ -21,206 +71,94 @@ The stored bytes are the record. A render is pure given its pins, so the same in
   out exactly as before. See `AshPaper.Theme`.
 - **Clause**: wording as literal runs plus typed holes, per locale.
 
-## Money
+## Money and determinism
 
-Every amount carries its ISO currency code. Amounts are never rounded, and formatting has a strict inverse, so
-what is printed parses back to the value that was given.
-
-## Determinism
+Every amount carries its ISO currency code. Amounts are never rounded, and formatting has a strict inverse, so what
+is printed parses back to the value that was given.
 
 Fonts are vendored (`priv/fonts`), system fonts are ignored, the Typst engine version is pinned, and the PDF
-`document_id` is derived from the layout, theme, document and pins. Limits are required, and any compiler warning
-fails the render.
+`document_id` is derived from the layout, theme, document and pins. Page and time limits are required, and any compiler
+warning fails the render.
 
-## Read-back
+## Installation
 
-After rendering, the PDF is read back and each labelled block is checked against the payload. Each block comes
-out `:passed`, `:failed` or `:unmeasured`. The reader handles only Type0 fonts and refuses form XObjects; it
-reads image XObjects only to check figures.
-`AshPaper.Verify.blocks/3` returns the text of each block as the read-back reads it, so two renders can be compared
-block by block. Spacing is never compared; words and their order are.
-
-What each check proves:
-
-- **Field**: the field's block contains its value.
-- **Clause**: the clause's block reads exactly the clause's text.
-- **Table row** (`paper-table`): the row contains its cells' values in column order. Text added around or between
-  them still passes.
-- **Table cell** (`paper-exact-table`, opt-in): each cell reads exactly its value. A cell is read inside its own
-  column, from its row's top down to the next row, so wrapped neighbouring cells cannot mix. A row moves whole to
-  the next page rather than split; a row taller than a page reads back `:unmeasured`.
-- **Section** (`paper-sections.typ`, opt-in): its heading reads exactly the section's heading, and its fields and
-  tables are read by the rules above. A section the document does not print fails. Each contents entry reads
-  exactly its heading and the page that heading is on, and the PDF's bookmarks equal the headings in order.
-- **Figure** (`paper-figures.typ`, opt-in): exactly one image is drawn between the figure's marks, and its decoded
-  pixels hash to the figure's raster hash. See [Figures](#figures).
-
-### Exact tables
-
-A layout opts in by importing the kernel's second library file and rendering the table with it:
-
-```typst
-#import "paper.typ": *
-#import "paper-exact.typ": paper-exact-table
-#show: paper-setup
-#paper-exact-table("steps")
-#paper-finish()
-```
-
-A layout that imports `paper-exact.typ` also pins it (`"paper_lib:paper-exact.typ"` in the render's pins); a layout
-that does not renders, pins and reads back exactly as before. In such a table a column may be of type `:runs`: a
-list of strings and `{:strong, string}`, printed with the strong runs in bold and compared as their joined text.
-`paper-table` does not print runs, so a table of runs read by the row rule is `:unmeasured`.
-
-### Sections
-
-A schema declares a section over a list; each row becomes a heading over its own fields and tables:
+Not on Hex, and there is no tagged release. Pin a commit:
 
 ```elixir
-section :chapters do
-  heading [:title]
-  field :goal, :text, label: [en: "Goal", fr: "But"]
-
-  table :steps do
-    field :action, :runs, label: "Action"
-    field :result, :text, label: "Result"
-  end
-end
+{:ash_paper, github: "lukegalea/ash_paper", ref: "e9abea2021d551b23b0cc74d6def1e87f08a4fa6"}
 ```
 
-A layout prints them, and a contents list, with the kernel's third library file:
+It needs Elixir 1.20 or later; CI runs Elixir 1.20.4 on OTP 27.3.4. It needs no database of its own. It pins
+`ash_typst` to 0.6.1 and `ash_open_lineage` to one commit, so an application that pins another `ash_open_lineage`
+commit needs `override: true` on its own entry.
 
-```typst
-#import "paper.typ": *
-#import "paper-sections.typ": paper-sections, paper-outline
-#show: paper-setup
-#paper-title()
-#paper-outline()
-#paper-sections()
-#paper-finish()
-```
+## Works with
 
-Each heading is an outlined level-2 heading, so the PDF gets a bookmark for it; the title stays out of the outline.
-The bookmarks must be exactly the sections' headings, so a layout that adds outlined headings of its own fails
-read-back. `paper-section(i)` prints one section, for a layout that places them itself. Section tables are exact
-tables. A schema without a section, and a layout that does not import the file, are unchanged.
+<!-- package-card:works-with:start -->
 
-### Figures
+| With | You get | How it arrives | Where they join |
+|---|---|---|---|
+| `ash_typst` | The Typst engine that turns a layout into PDF bytes. | required dependency | [code](lib/ash_paper/render.ex) |
+| `ex_money` | Amounts that carry their ISO currency code and print without rounding. | required dependency | [code](lib/ash_paper/format.ex) |
+| `ash_open_lineage` | A snapshot of hashes and references for what produced each document. | required dependency | [code](lib/ash_paper/snapshot.ex) |
+| `ash_planning` | A record over time of which schema, layout and theme each document kind used. | joined by the host, or by the other package | [code](lib/ash_paper/binding.ex) |
+| `ash_journeys` | Journey manuals rendered as PDFs. | joined by the host, or by the other package | [code](lib/ash_paper/render.ex) |
+| `ash_acceptance` | Ceremony packets rendered as read-back-verified PDFs. | joined by the host, or by the other package | [code](lib/ash_paper/render.ex) |
+| `ash_cloak` | A host can encrypt the payload, facts and hash key on a render record. | development and tests | [code](lib/ash_paper/fragment/run.ex) |
 
-A section may carry figures: PNG images, each named by a key and pinned by the SHA-256 of its bytes. The schema
-names where each row keeps them:
+<!-- package-card:works-with:end -->
 
-```elixir
-section :chapters do
-  heading [:title]
-  figures [:shots]
-end
-```
+## What it adds
 
-Each row's `shots` is a list of maps: `key` (letters, digits, `-` and `_`, unique in the row), `digest` (the
-lowercase hex SHA-256 of the PNG bytes), `raster` (the hash of its pixels, from `AshPaper.Raster.hash/1`), `alt`
-(its alternative text) and an optional `width` (a percentage of the text width, 100 when absent). A layout prints
-them with the kernel's fourth library file, by key, never by digest or file name; the lint still refuses
-`image(` and `read(` in a layout:
+<!-- package-card:surfaces:start -->
 
-```typst
-#import "paper.typ": *
-#import "paper-sections.typ": paper-section
-#import "paper-figures.typ": paper-section-figures
-#show: paper-setup
-#for i in range(paper-data.sections.len()) {
-  paper-section(i)
-  paper-section-figures(paper-data.sections.at(i))
-}
-#paper-finish()
-```
+| Surface | Kind |
+|---|---|
+| [`use AshPaper.Schema`](lib/ash_paper/schema/dsl.ex) | DSL: the read paths a document may use |
+| [`use AshPaper.Layout`](lib/ash_paper/layout.ex) | host-owned Typst source, linted and hashed |
+| [`AshPaper.Theme`, `AshPaper.Clause`](lib/ash_paper/theme.ex) | typed look tokens; wording with typed holes per locale |
+| [`AshPaper.Render.render/5`](lib/ash_paper/render.ex) | function: payload to PDF bytes |
+| [`AshPaper.Verify`](lib/ash_paper/verify.ex) | reads the PDF back against the payload |
+| [`AshPaper.Compare`](lib/ash_paper/compare.ex) | what a change would do to documents already rendered |
+| [`AshPaper.Fragment.Run`](lib/ash_paper/fragment/run.ex) | fragment: one render and its read-back status |
+| [`mix paper.lock`](lib/mix/tasks/paper.lock.ex) | locks schema and layout hashes; `--check` fails on drift |
+| [`mix paper.impact`](lib/mix/tasks/paper.impact.ex) | the block-by-block diff of a layout change over samples |
 
-`paper-section-figure(s, key)` prints one figure, for a layout that places them itself.
+<!-- package-card:surfaces:end -->
 
-The render takes the bytes by digest and a pixel limit, which a document with figures requires:
+## See it working
 
-```elixir
-AshPaper.Render.render(layout, theme, payload, [],
-  max_pages: 40, timeout_ms: 30_000, figures: %{digest => png}, max_figure_pixels: 4_000_000)
-```
+<!-- package-card:journeys:start -->
 
-It refuses, before Typst sees them: bytes whose SHA-256 is not their digest, bytes no figure declares (so bytes
-that print nothing never change a document), a declared figure without bytes, anything but an 8-bit RGB or RGBA
-PNG that is not interlaced (an SVG is told to rasterise first), a PNG whose header declares more pixels than the
-limit (nothing is decoded), and a PNG whose pixel data inflates past the size its header declares.
+A worked example that CI runs: [`test/render_test.exs`](test/render_test.exs).
 
-**What read-back checks is the pixels, not the file.** Typst re-encodes a PNG when it writes the PDF, so the
-PDF never holds the figure's file bytes, and a byte comparison would fail every figure. The pixels survive: for
-each declared figure, read-back finds its marks, requires exactly one image drawn between them, decodes that
-image (its samples and its soft mask, as 8-bit RGBA, under the same limit, passed to
-`Verify.read_back(..., max_figure_pixels: n)`) and compares its hash with the figure's `raster`. A figure the
-document does not print, an extra image between a figure's marks, a changed pixel or two figures swapped fail,
-naming the figure. An image the reader cannot decode, or one past the limit, is `:unmeasured`. The raster hash
-is the SHA-256 of `"ash_paper.raster.1"`, the width and height as 32-bit big-endian integers, and the RGBA
-pixels row by row, so a caller computes the expected value from its PNG with `AshPaper.Raster.hash/1`, the
-kernel's own definition. Alt text is passed to Typst but not read back.
+<!-- package-card:journeys:end -->
 
-The figure digests are in the payload, so the `document_id` covers them. A schema, payload or layout without
-figures hashes, renders and reads back exactly as before.
+## What it does not do
 
-## Storing a render and coming back to it
+<!-- package-card:limits:start -->
 
-A host stores `Payload.document/2` and the payload's `facts`; `Payload.from_document/3` rebuilds the payload from
-them (atom or string keys), and `Payload.document_clauses/1` the clauses. `Snapshot.stored/1` is the snapshot as a
-JSON column keeps it, `Snapshot.pinned/2` reads a pin (the theme's, say) back out, and `Snapshot.payload_hash/2`
-recomputes the keyed payload hash it embeds. `Clause.from_stored/1` reads a clause stored as JSON.
+- The API may change, and nothing is published to Hex.
+- Values format in English and French only.
+- Read-back handles Type0 fonts only and refuses form XObjects.
+- Read-back does not compare spacing, and does not read a figure's alternative text.
+- It stores nothing. The host keeps the bytes and the run record, and seals the personal data in them.
+- The layout lint is a backstop for code review, not a sandbox.
 
-## Comparing two renders
+<!-- package-card:limits:end -->
 
-`AshPaper.Compare.compare/3` re-renders a recorded render as it was and as a candidate would have it (another
-layout, theme or clauses, or one clause swapped) and compares the two block by block. The baseline must reproduce
-what was recorded of it (its digest, its bytes or its block read-back) or the outcome is `:unreproducible`, never
-`:unchanged`. A baseline that records none of them is refused unless the caller passes `allow_unrecorded: true`;
-the result is then marked `baseline: :unrecorded`, and `report/3` counts it as `unrecorded`, never as `unchanged`.
-A candidate that does not render or read back is `:failed`. A change outside what the candidate was
-expected to touch (another block, the page count, the page furniture) is flagged as collateral.
+## Guides
 
-```elixir
-AshPaper.Compare.compare(
-  %{layout: MyApp.Paper.Letter, theme: theme, payload: payload, clauses: clauses, digest: run.digest},
-  [clause: revised_clause],
-  max_pages: 20, timeout_ms: 30_000
-)
-#=> {:ok, %{outcome: :changed, blocks: [%{block: "clause:intro", before: "...", after: "..."}], collateral: []}}
-```
+- [Read-back](documentation/topics/read-back.md): what each check proves.
+- [Exact tables, sections and figures](documentation/topics/tables-sections-figures.md): the opt-in kernel files.
+- [Stored renders](documentation/topics/stored-renders.md): storing, comparing, the run fragment and the lock.
+- [Changelog](CHANGELOG.md) and [security policy](SECURITY.md).
 
-`mix paper.impact --layout <module> [--cap N]` runs it over the samples a host names with
-`config :ash_paper, :impact_samples, MyApp.Paper.Samples` (an `AshPaper.Compare.Samples`), prints the report, and
-exits non-zero when any sample fails: the reviewer's diff for a layout change. Fixture samples record no digest, so
-the task compares them with `allow_unrecorded: true` and prints that their baseline was not recorded. It never
-touches a database.
+## Development
 
-## Run fragment and AshPlanning
+`mix format --check-formatted`, `mix compile --warnings-as-errors` and `mix test` must pass; CI runs all three.
 
-`AshPaper.Fragment.Run` is a run fragment holding what a render used and produced: the snapshot, digest, payload and
-facts, the payload hash key, the stored bytes' id and why each clause is in the document. `record_render` takes the
-key and the clause reasons as inputs or from `context: %{paper: ...}`, so a host that seals `payload` and `facts`
-seals the key beside them. `AshPaper.Fragment.Run.problem/1` turns any render, read-back or issue error into a map
-the run can store. `AshPaper.Binding` gives the
-selection shape an AshPlanning binding needs, and `AshPaper.Binding.check/4` says whether a stored selection still
-pins the schema, layout and theme the code declares.
+## Licence
 
-## Locking
-
-`mix paper.lock` writes `priv/paper.lock.json` from `config :ash_paper, schemas: [...], layouts: [...]`;
-`mix paper.lock --check` fails when they drift. Spark verifier errors only warn on a plain compile, so hosts
-should compile with `--warnings-as-errors` and run `mix paper.lock --check` in CI.
-
-## Install
-
-Pinned by GitHub ref, not published to Hex:
-
-```elixir
-{:ash_paper, github: "lukegalea/ash_paper", ref: "<commit sha>"}
-```
-
-## Credits
-
-Carlito, Caladea and Liberation 2.x fonts, under the SIL Open Font License 1.1 (see `priv/fonts/*.copyright`).
-
-MIT licensed.
+MIT. See [LICENSE](LICENSE). The vendored Carlito, Caladea and Liberation 2 fonts are under the SIL Open Font
+License 1.1; their copyright files sit beside them in `priv/fonts`. See [NOTICE](NOTICE).
