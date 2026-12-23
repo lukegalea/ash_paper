@@ -1,0 +1,107 @@
+{
+  "status": {
+    "stage": "early",
+    "note": "0.1.0-dev, git only. The API may change."
+  },
+  "spectrum": {
+    "rung": "declaration",
+    "note": "What a document may state is declared and locked, and read-back never counts an unmeasured block as passed. No model takes part."
+  },
+  "links": {
+    "domain_map": "https://github.com/lukegalea/ash_enterprise/blob/main/docs/DOMAIN-MAP.md",
+    "spectrum": "https://github.com/lukegalea/ash_enterprise/blob/main/docs/manifesto/08-models-observe-declarations-decide.md#the-spectrum"
+  },
+  "works_with": [
+    {
+      "package": "ash_typst",
+      "enables": "The Typst engine that turns a layout into PDF bytes.",
+      "evidence": "lib/ash_paper/render.ex"
+    },
+    {
+      "package": "ex_money",
+      "enables": "Amounts that carry their ISO currency code and print without rounding.",
+      "evidence": "lib/ash_paper/format.ex"
+    },
+    {
+      "package": "ash_open_lineage",
+      "enables": "A snapshot of hashes and references for what produced each document.",
+      "evidence": "lib/ash_paper/snapshot.ex"
+    },
+    {
+      "package": "ash_planning",
+      "enables": "A record over time of which schema, layout and theme each document kind used.",
+      "evidence": "lib/ash_paper/binding.ex"
+    },
+    {
+      "package": "ash_journeys",
+      "enables": "Journey manuals rendered as PDFs.",
+      "evidence": "lib/ash_paper/render.ex"
+    },
+    {
+      "package": "ash_acceptance",
+      "enables": "Ceremony packets rendered as read-back-verified PDFs.",
+      "evidence": "lib/ash_paper/render.ex"
+    },
+    {
+      "package": "ash_cloak",
+      "enables": "A host can encrypt the payload, facts and hash key on a render record.",
+      "evidence": "lib/ash_paper/fragment/run.ex"
+    }
+  ],
+  "surfaces": [
+    {
+      "name": "`use AshPaper.Schema`",
+      "kind": "DSL: the read paths a document may use",
+      "evidence": "lib/ash_paper/schema/dsl.ex"
+    },
+    {
+      "name": "`use AshPaper.Layout`",
+      "kind": "host-owned Typst source, linted and hashed",
+      "evidence": "lib/ash_paper/layout.ex"
+    },
+    {
+      "name": "`AshPaper.Theme`, `AshPaper.Clause`",
+      "kind": "typed look tokens; wording with typed holes per locale",
+      "evidence": "lib/ash_paper/theme.ex"
+    },
+    {
+      "name": "`AshPaper.Render.render/5`",
+      "kind": "function: payload to PDF bytes",
+      "evidence": "lib/ash_paper/render.ex"
+    },
+    {
+      "name": "`AshPaper.Verify`",
+      "kind": "reads the PDF back against the payload",
+      "evidence": "lib/ash_paper/verify.ex"
+    },
+    {
+      "name": "`AshPaper.Compare`",
+      "kind": "what a change would do to documents already rendered",
+      "evidence": "lib/ash_paper/compare.ex"
+    },
+    {
+      "name": "`AshPaper.Fragment.Run`",
+      "kind": "fragment: one render and its read-back status",
+      "evidence": "lib/ash_paper/fragment/run.ex"
+    },
+    {
+      "name": "`mix paper.lock`",
+      "kind": "locks schema and layout hashes; `--check` fails on drift",
+      "evidence": "lib/mix/tasks/paper.lock.ex"
+    },
+    {
+      "name": "`mix paper.impact`",
+      "kind": "the block-by-block diff of a layout change over samples",
+      "evidence": "lib/mix/tasks/paper.impact.ex"
+    }
+  ],
+  "example": "test/render_test.exs",
+  "limits": [
+    "The API may change, and nothing is published to Hex.",
+    "Values format in English and French only.",
+    "Read-back handles Type0 fonts only and refuses form XObjects.",
+    "Read-back does not compare spacing, and does not read a figure's alternative text.",
+    "It stores nothing. The host keeps the bytes and the run record, and seals the personal data in them.",
+    "The layout lint is a backstop for code review, not a sandbox."
+  ]
+}

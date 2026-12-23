@@ -1,6 +1,11 @@
 defmodule AshPaper.MixProject do
   use Mix.Project
 
+  @description """
+  PDF documents from Ash data: declare what a document may state, render it to the same
+  bytes each time, and read the PDF back against the data.
+  """
+
   def project do
     [
       app: :ash_paper,
@@ -8,6 +13,7 @@ defmodule AshPaper.MixProject do
       elixir: "~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
+      description: @description,
       deps: deps()
     ]
   end
