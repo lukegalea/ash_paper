@@ -89,8 +89,10 @@ Not on Hex, and there is no tagged release. Pin a commit:
 ```
 
 It needs Elixir 1.20 or later; CI runs Elixir 1.20.4 on OTP 27.3.4. It needs no database of its own. It pins
-`ash_typst` to 0.6.1 and `ash_open_lineage` to one commit, so an application that pins another `ash_open_lineage`
-commit needs `override: true` on its own entry.
+`ash_typst` to 0.6.1 and `ash_open_lineage` to one commit, so an application that declares
+`ash_open_lineage` differently, or uses `ash_planning`, which declares it without a commit, needs its own
+`ash_open_lineage` entry with `override: true`. `ash_journeys` and `ash_acceptance` pin an older `ash_paper` commit:
+with either of them, add `override: true` to the entry above.
 
 ## Works with
 
