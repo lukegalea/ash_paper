@@ -26,7 +26,7 @@ defmodule AshPaper.MixProject do
   defp deps do
     [
       # Test-only: the static checks behind test/serial_files_guard_test.exs.
-      {:scoped_env, github: "lukegalea/scoped_env", tag: "v0.2.0", only: :test, runtime: false},
+      {:scoped_env, github: "lukegalea/scoped_env", tag: "v0.3.1", only: :test, runtime: false},
       {:ash, "~> 3.39"},
       {:spark, "~> 2.7"},
       {:ash_typst, "== 0.6.1"},
