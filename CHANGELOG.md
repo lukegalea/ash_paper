@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Lock ash 3.43.2, hpax 1.1.1 and mint 1.12.2 for this repository's own builds, past their published
+  advisories. The requirements in `mix.exs` are unchanged: a host takes the fixes in its own lock.
 - Require ash 3.39.1 and yaml_elixir 2.13.0, which fix EEF-CVE-2026-126333, EEF-CVE-2026-135701, EEF-CVE-2026-137159, EEF-CVE-2026-140867 and EEF-CVE-2026-140436.
 - A crash inside a render returns `{:error, {:engine_crashed, reason}}` instead of exiting the caller. The render
   runs unlinked, under the `AshPaper.RenderSupervisor` task supervisor the application now starts, and is still
